@@ -253,6 +253,65 @@ describe("approvalForm.buildForm", () => {
     ]);
     expect(parseApprovalForm("leave", sickForm)).toBeNull();
   });
+
+  it("parses 1-day remote forms from Approval app where end === start as full day", () => {
+    const midnightVnForm = JSON.stringify([
+      {
+        id: WIDGET_REMOTE_DATE_INTERVAL,
+        type: "dateInterval",
+        value: {
+          start: "2026-06-03T17:00:00Z",
+          end: "2026-06-03T17:00:00Z",
+          interval: 1,
+        },
+      },
+      {
+        id: WIDGET_REMOTE_REASON,
+        type: "textarea",
+        value: "WFH",
+      },
+    ]);
+    expect(parseApprovalForm("remote", midnightVnForm)).toEqual({
+      type: "remote",
+      start: "2026-06-04",
+      startPart: "full",
+      end: "2026-06-04",
+      endPart: "full",
+      reason: "WFH",
+    });
+
+    const morningHoursForm = JSON.stringify([
+      {
+        id: WIDGET_REMOTE_DATE_INTERVAL,
+        type: "dateInterval",
+        value: {
+          start: "2026-11-23T01:41:00Z",
+          end: "2026-11-23T01:41:00Z",
+          interval: 8,
+        },
+      },
+    ]);
+    expect(parseApprovalForm("remote", morningHoursForm)).toEqual({
+      type: "remote",
+      start: "2026-11-23",
+      startPart: "full",
+      end: "2026-11-23",
+      endPart: "full",
+    });
+
+    const invalidOrderForm = JSON.stringify([
+      {
+        id: WIDGET_REMOTE_DATE_INTERVAL,
+        type: "dateInterval",
+        value: {
+          start: "2026-11-23T05:00:00Z",
+          end: "2026-11-23T01:00:00Z",
+          interval: 1,
+        },
+      },
+    ]);
+    expect(parseApprovalForm("remote", invalidOrderForm)).toBeNull();
+  });
 });
 
 describe("approval API helpers", () => {

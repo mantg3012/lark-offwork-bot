@@ -214,13 +214,23 @@ export function parseApprovalForm(
 
     const startMs = Date.parse(startRaw);
     const endMs = Date.parse(endRaw);
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null;
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return null;
 
     const startDate = msToDateStr(startMs, timeZone);
-    const endDate = msToDateStr(endMs - 1, timeZone);
-    if (startDate > endDate) return null;
+    let endDate: string;
+    let startPart: DayPart;
+    let endPart: DayPart;
 
-    const { startPart, endPart } = inferParts(startMs, endMs, startDate, endDate, timeZone, false);
+    if (endMs === startMs) {
+      endDate = startDate;
+      startPart = "full";
+      endPart = "full";
+    } else {
+      endDate = msToDateStr(endMs - 1, timeZone);
+      if (startDate > endDate) return null;
+
+      ({ startPart, endPart } = inferParts(startMs, endMs, startDate, endDate, timeZone, false));
+    }
 
     const reasonWidget = widgets.find(
       (w) => w.type === "textarea" || w.id === WIDGET_REMOTE_REASON,

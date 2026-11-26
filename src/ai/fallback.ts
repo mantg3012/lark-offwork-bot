@@ -131,6 +131,8 @@ export async function aiParse(
       body: JSON.stringify({
         model: ANTHROPIC_MODEL,
         max_tokens: AI_MAX_TOKENS,
+        thinking: { type: "disabled" },
+        output_config: { effort: "low" },
         system: buildSystemPrompt(today, timeZone),
         messages: [{ role: "user", content: text }],
       }),

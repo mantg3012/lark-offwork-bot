@@ -22,7 +22,7 @@ export function inactiveUserReply(openId: string): string {
 }
 
 export const HELP_TEXT = [
-  "Hướng dẫn sử dụng bot nghỉ phép & remote:",
+  "Hướng dẫn sử dụng HR Bot (nghỉ phép & remote):",
   "- /nghi : mở form xin nghỉ phép năm",
   "- /remote : mở form đăng ký remote",
   "- /phep : xem số ngày phép còn lại và số ngày remote trong tháng",

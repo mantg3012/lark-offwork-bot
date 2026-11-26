@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { listInstanceCodes } from "../src/lark/approval";
 import { batchCreate, batchUpdate, searchRecords } from "../src/lark/bitable";
 import { createLarkClient } from "../src/lark/client";
 import { sendCard, sendText, updateCard } from "../src/lark/im";
@@ -135,5 +136,59 @@ describe("bitable helpers", () => {
     const updated = await batchUpdate(client, "app_tok", "tbl_1", toUpdate);
     expect(updated).toHaveLength(502);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("approval helpers", () => {
+  it("listInstanceCodes paginates with page_size 100 until has_more is false", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          code: 0,
+          data: {
+            instance_code_list: ["inst_1", "inst_2"],
+            has_more: true,
+            page_token: "tok_2",
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          code: 0,
+          data: {
+            instance_code_list: ["inst_3"],
+            has_more: false,
+          },
+        }),
+      );
+    const client = createLarkClient("https://open.larksuite.com", "t-1", fetchMock);
+
+    const codes = await listInstanceCodes(client, "APP_CODE_1", 1700000000000, 1700100000000);
+
+    expect(codes).toEqual(["inst_1", "inst_2", "inst_3"]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "https://open.larksuite.com/open-apis/approval/v4/instances?approval_code=APP_CODE_1&start_time=1700000000000&end_time=1700100000000&page_size=100",
+    );
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "https://open.larksuite.com/open-apis/approval/v4/instances?approval_code=APP_CODE_1&start_time=1700000000000&end_time=1700100000000&page_size=100&page_token=tok_2",
+    );
+  });
+
+  it("listInstanceCodes returns empty array when no instances exist", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      jsonResponse({
+        code: 0,
+        data: {
+          has_more: false,
+        },
+      }),
+    );
+    const client = createLarkClient("https://open.larksuite.com", "t-1", fetchMock);
+
+    const codes = await listInstanceCodes(client, "APP_CODE_2", 1000, 2000);
+    expect(codes).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

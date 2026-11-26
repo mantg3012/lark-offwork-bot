@@ -56,6 +56,8 @@ describe("aiParse fallback", () => {
     const body = JSON.parse(init?.body as string);
     expect(body.model).toBe(ANTHROPIC_MODEL);
     expect(body.max_tokens).toBe(200);
+    expect(body.thinking).toEqual({ type: "disabled" });
+    expect(body.output_config).toEqual({ effort: "low" });
     expect(body.system).toContain("2026-11-26");
     expect(body.system).toContain("Thứ 5");
     expect(body.messages).toEqual([

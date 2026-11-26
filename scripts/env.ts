@@ -41,3 +41,38 @@ export function loadScriptEnv(): ScriptEnv {
     process.exit(1);
   }
 }
+
+export function loadWranglerVars(path = "wrangler.toml"): Record<string, string> {
+  const vars: Record<string, string> = {};
+  let content: string;
+  try {
+    content = readFileSync(path, "utf8");
+  } catch {
+    return vars;
+  }
+
+  let inVarsSection = false;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("[")) {
+      inVarsSection = line === "[vars]";
+      continue;
+    }
+    if (!inVarsSection) continue;
+
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]*)"/.exec(line);
+    if (match) {
+      vars[match[1]] = match[2];
+    }
+  }
+  return vars;
+}
+
+export function requireConfigVar(name: string, wranglerVars: Record<string, string>): string {
+  const val = process.env[name]?.trim() || wranglerVars[name]?.trim();
+  if (!val) {
+    throw new Error(`Missing required config variable: ${name} (in .dev.vars or wrangler.toml)`);
+  }
+  return val;
+}

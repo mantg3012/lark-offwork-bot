@@ -9,6 +9,8 @@
     "setup-base": "tsx scripts/setup-base.ts",
     "spike": "tsx scripts/spike-approval.ts",
     "subscribe": "tsx scripts/subscribe-approval.ts",
+    "backfill": "tsx scripts/backfill.ts",
+    "seed-holidays": "tsx scripts/seed-holidays.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit && tsc --noEmit -p scripts"
   },

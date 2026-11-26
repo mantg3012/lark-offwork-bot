@@ -1,6 +1,6 @@
-import { type BitableRecord, searchRecords } from "../lark/bitable";
+import { type BitableRecord, batchCreate, searchRecords } from "../lark/bitable";
 import type { LarkClient } from "../lark/client";
-import { DEFAULT_TIMEZONE, readBoolean, readDate, readText } from "./fields";
+import { dateStrToMs, DEFAULT_TIMEZONE, readBoolean, readDate, readText } from "./fields";
 
 export interface Employee {
   recordId: string;
@@ -10,8 +10,16 @@ export interface Employee {
   active: boolean;
 }
 
+export interface CreateEmployeeInput {
+  openId: string;
+  name: string;
+  probationPassDate?: string | null;
+  active?: boolean;
+}
+
 export interface EmployeesRepo {
   getByOpenId(openId: string): Promise<Employee | null>;
+  create(input: CreateEmployeeInput): Promise<Employee>;
 }
 
 function mapEmployee(record: BitableRecord, timeZone: string): Employee {
@@ -38,6 +46,23 @@ export function createEmployeesRepo(
       });
       if (records.length === 0) return null;
       return mapEmployee(records[0], timeZone);
+    },
+
+    async create(input: CreateEmployeeInput): Promise<Employee> {
+      const fields: Record<string, unknown> = {
+        open_id: input.openId,
+        name: input.name,
+        active: input.active ?? false,
+      };
+      if (input.probationPassDate) {
+        fields.probation_pass_date = dateStrToMs(input.probationPassDate, timeZone);
+      }
+
+      const created = await batchCreate(client, appToken, tableId, [{ fields }]);
+      if (created.length === 0) {
+        throw new Error("Bitable batchCreate returned no records for Employees");
+      }
+      return mapEmployee(created[0], timeZone);
     },
   };
 }

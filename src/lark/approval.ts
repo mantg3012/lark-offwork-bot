@@ -8,6 +8,14 @@ export interface ApprovalInstance {
   reverted?: boolean;
 }
 
+interface ListInstancesData {
+  instance_code_list?: string[];
+  page_token?: string;
+  has_more?: boolean;
+}
+
+const LIST_PAGE_SIZE = 100;
+
 const ALREADY_SUBSCRIBED_CODES = new Set([60007, 1390007]);
 
 export function isAlreadySubscribedError(err: unknown): boolean {
@@ -49,6 +57,39 @@ export async function cancelInstance(
       user_id: openId,
     },
   });
+}
+
+export async function listInstanceCodes(
+  client: LarkClient,
+  approvalCode: string,
+  startMs: number,
+  endMs: number,
+): Promise<string[]> {
+  const all: string[] = [];
+  let pageToken: string | undefined;
+
+  while (true) {
+    const data = await client.request<ListInstancesData>("GET", "/approval/v4/instances", {
+      query: {
+        approval_code: approvalCode,
+        start_time: String(startMs),
+        end_time: String(endMs),
+        page_size: LIST_PAGE_SIZE,
+        page_token: pageToken,
+      },
+    });
+
+    if (Array.isArray(data?.instance_code_list)) {
+      all.push(...data.instance_code_list);
+    }
+
+    if (!data?.has_more || !data.page_token) {
+      break;
+    }
+    pageToken = data.page_token;
+  }
+
+  return all;
 }
 
 export async function getInstance(
