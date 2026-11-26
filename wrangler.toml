@@ -1,0 +1,23 @@
+name = "lark-leave-bot"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "f3d101ef0f104f09a6f233477181f098"
+
+[vars]
+LARK_DOMAIN = "https://open.larksuite.com"
+TIMEZONE = "Asia/Ho_Chi_Minh"
+BASE_APP_TOKEN = "BNPPwhyb9iwDogkKU3QlT2omgWg"
+TABLE_EMPLOYEES = "tblJFXfPbDUfduqH"
+TABLE_REQUESTS = "tbllac41ShVRBPr7"
+TABLE_LEDGER = "tblkqCNuRiL2Oxpy"
+TABLE_HOLIDAYS = "tblgDJxA7XmagTa9"
+TABLE_CONFIG = "tblZROs7bxIrAdPP"
+TABLE_PARSELOG = "tbljlP3N2j4v77n4"
+APPROVAL_CODE_REMOTE = "72FA0E8B-4446-4E4B-8D05-66F151CE604C"
+APPROVAL_CODE_LEAVE = "72A5FBFF-7F4C-4233-A0E5-E421E1E6276D"
+
+[observability]
+enabled = true
