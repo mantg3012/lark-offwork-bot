@@ -41,3 +41,15 @@ export function accrued(
   const months = endMonth - startMonth + 1;
   return Math.min(roundAmount(months * cfg.monthlyAccrual), cfg.annualQuota);
 }
+
+/**
+ * Compute full-year leave entitlement in `year` (as of month 12)
+ * given the employee's contract / probation pass date (or null).
+ */
+export function entitlement(
+  passDate: string | null,
+  year: number,
+  cfg: PolicyConfig = DEFAULT_CONFIG,
+): number {
+  return accrued(passDate, year, 12, cfg);
+}

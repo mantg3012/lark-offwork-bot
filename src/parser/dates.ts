@@ -11,6 +11,7 @@ export interface NormalizedText {
 
 export type RelativeDateKind = "today" | "tomorrow" | "day_after_tomorrow";
 export type WeekModifier = "this" | "next";
+export type MonthModifier = "this" | "next";
 /** Vietnamese weekday numbering: 2 = Monday ... 7 = Saturday, 8 = Sunday. */
 export type VietnameseWeekday = 2 | 3 | 4 | 5 | 6 | 7 | 8;
 
@@ -106,6 +107,11 @@ function getIsoDayIndex(dateStr: string): number {
   return (utcDay + 6) % 7;
 }
 
+/** Return Vietnamese weekday (2 = Mon .. 7 = Sat, 8 = Sun) for a YYYY-MM-DD date string. */
+export function getVietnameseWeekday(dateStr: string): VietnameseWeekday {
+  return (getIsoDayIndex(dateStr) + 2) as VietnameseWeekday;
+}
+
 /** Resolve relative date keywords ("hôm nay"/"nay", "mai", "mốt"/"ngày kia"). */
 export function resolveRelativeDate(kind: RelativeDateKind, today: string): string {
   parseDate(today);
@@ -140,6 +146,65 @@ export function resolveWeekday(
   const thisMonday = addDays(today, -todayIso);
   const weekOffset = modifier === "next" ? 7 : 0;
   return addDays(thisMonday, weekOffset + targetIso);
+}
+
+/**
+ * Resolve the Nth (1..5) or "last" occurrence of `weekday` (2..7 = Mon..Sat, 8 = Sun)
+ * in the specified `month` relative to `today` (YYYY-MM-DD).
+ * - Numeric `month` (1..12): uses `today`'s year, or next year if that month has already passed.
+ * - "this" / "next": current or next calendar month relative to `today`.
+ * Returns `null` if `month` is invalid or that Nth weekday does not exist in the target month.
+ */
+export function resolveNthWeekdayOfMonth(
+  weekday: VietnameseWeekday,
+  n: number | "last",
+  month: number | MonthModifier,
+  today: string,
+): string | null {
+  const todayParts = parseDate(today);
+
+  let targetYear = todayParts.year;
+  let targetMonth: number;
+
+  if (month === "this") {
+    targetMonth = todayParts.month;
+  } else if (month === "next") {
+    if (todayParts.month === 12) {
+      targetYear += 1;
+      targetMonth = 1;
+    } else {
+      targetMonth = todayParts.month + 1;
+    }
+  } else {
+    if (!Number.isInteger(month) || month < 1 || month > 12) {
+      return null;
+    }
+    targetMonth = month;
+    if (month < todayParts.month) {
+      targetYear += 1;
+    }
+  }
+
+  const daysInMonth = new Date(Date.UTC(targetYear, targetMonth, 0)).getUTCDate();
+  const targetIso = weekday - 2; // Mon=0 .. Sun=6
+
+  if (n === "last") {
+    const lastIso = getIsoDayIndex(formatYmd(targetYear, targetMonth, daysInMonth));
+    const day = daysInMonth - ((lastIso - targetIso + 7) % 7);
+    return formatYmd(targetYear, targetMonth, day);
+  }
+
+  if (!Number.isInteger(n) || n < 1) {
+    return null;
+  }
+
+  const firstIso = getIsoDayIndex(formatYmd(targetYear, targetMonth, 1));
+  const firstDay = 1 + ((targetIso - firstIso + 7) % 7);
+  const day = firstDay + (n - 1) * 7;
+  if (day > daysInMonth) {
+    return null;
+  }
+  return formatYmd(targetYear, targetMonth, day);
 }
 
 function isValidCalendarDate(year: number, month: number, day: number): boolean {

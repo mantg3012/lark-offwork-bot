@@ -2,16 +2,20 @@ import { buildResultCard } from "../cards";
 import type { Env } from "../config";
 import { roundAmount } from "../domain/date";
 import { expandDays } from "../domain/days";
-import type { RequestStatus, RequestType } from "../domain/types";
+import type { RequestStatus } from "../domain/types";
 import { getInstance } from "../lark/approval";
-import { parseApprovalForm } from "../lark/approvalForm";
+import { parseApprovalForm, parseTimeApprovalForm } from "../lark/approvalForm";
 import { createLarkClient } from "../lark/client";
 import { sendCard } from "../lark/im";
 import { getCachedTenantAccessToken } from "../lark/token";
 import { DEFAULT_TIMEZONE } from "../repo/fields";
 import { createHolidaysRepo } from "../repo/holidays";
 import { createLedgerRepo } from "../repo/ledger";
-import { createRequestsRepo } from "../repo/requests";
+import {
+  createRequestsRepo,
+  isTimeRequestType,
+  type StoredRequestType,
+} from "../repo/requests";
 import { yearsInRange } from "./requestFlow";
 
 export interface ApprovalInstanceEvent {
@@ -43,9 +47,12 @@ export function mapApprovalStatus(rawStatus: string): FinalRequestStatus | null 
   }
 }
 
-function resolveRequestType(approvalCode: string, env: Env): RequestType | null {
-  if (approvalCode === env.APPROVAL_CODE_REMOTE) return "remote";
-  if (approvalCode === env.APPROVAL_CODE_LEAVE) return "leave";
+function resolveRequestType(approvalCode: string, env: Env): StoredRequestType | null {
+  if (!approvalCode) return null;
+  if (env.APPROVAL_CODE_REMOTE && approvalCode === env.APPROVAL_CODE_REMOTE) return "remote";
+  if (env.APPROVAL_CODE_LEAVE && approvalCode === env.APPROVAL_CODE_LEAVE) return "leave";
+  if (env.APPROVAL_CODE_LATE && approvalCode === env.APPROVAL_CODE_LATE) return "late";
+  if (env.APPROVAL_CODE_EARLY && approvalCode === env.APPROVAL_CODE_EARLY) return "early";
   return null;
 }
 
@@ -70,7 +77,6 @@ export async function handleApprovalEvent(
   const client = createLarkClient(env.LARK_DOMAIN, token, fetchFn);
 
   const requestsRepo = createRequestsRepo(client, env.BASE_APP_TOKEN, env.TABLE_REQUESTS, timeZone);
-  const ledgerRepo = createLedgerRepo(client, env.BASE_APP_TOKEN, env.TABLE_LEDGER, timeZone);
 
   const existing = await requestsRepo.getByInstanceCode(ev.instanceCode);
   if (existing) {
@@ -78,7 +84,10 @@ export async function handleApprovalEvent(
       return;
     }
     await requestsRepo.updateStatus(existing.requestId, mappedStatus);
-    await ledgerRepo.updateStatusByRequestId(existing.requestId, mappedStatus);
+    if (!isTimeRequestType(existing.type)) {
+      const ledgerRepo = createLedgerRepo(client, env.BASE_APP_TOKEN, env.TABLE_LEDGER, timeZone);
+      await ledgerRepo.updateStatusByRequestId(existing.requestId, mappedStatus);
+    }
 
     await sendCard(
       client,
@@ -91,6 +100,8 @@ export async function handleApprovalEvent(
         startPart: existing.startPart,
         endPart: existing.endPart,
         totalDays: existing.totalDays,
+        time: existing.time,
+        minutes: existing.minutes,
         instanceCode: existing.approvalInstanceCode || ev.instanceCode,
       }),
     );
@@ -104,6 +115,31 @@ export async function handleApprovalEvent(
   }
 
   const finalStatus: RequestStatus = instance.reverted ? "canceled" : mappedStatus;
+
+  if (isTimeRequestType(requestType)) {
+    const parsedTime = parseTimeApprovalForm(requestType, instance.form, timeZone);
+    if (!parsedTime) {
+      return;
+    }
+
+    const requestId = crypto.randomUUID();
+    await requestsRepo.create({
+      requestId,
+      openId: instance.open_id,
+      type: parsedTime.kind,
+      startDate: parsedTime.date,
+      endDate: parsedTime.date,
+      totalDays: 0,
+      time: parsedTime.time,
+      minutes: parsedTime.minutes,
+      reason: parsedTime.reason ?? "",
+      status: finalStatus,
+      approvalInstanceCode: ev.instanceCode,
+      source: "form",
+    });
+    return;
+  }
+
   const parsed = parseApprovalForm(requestType, instance.form, timeZone);
   if (!parsed) {
     return;
@@ -136,6 +172,7 @@ export async function handleApprovalEvent(
     source: "form",
   });
 
+  const ledgerRepo = createLedgerRepo(client, env.BASE_APP_TOKEN, env.TABLE_LEDGER, timeZone);
   await ledgerRepo.createForRequest({
     requestId,
     openId: instance.open_id,

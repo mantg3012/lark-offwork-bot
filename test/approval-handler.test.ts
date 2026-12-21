@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/config";
 import { handleApprovalEvent, mapApprovalStatus } from "../src/handlers/approval";
-import { buildForm, WIDGET_LEAVE_GROUP } from "../src/lark/approvalForm";
+import { WIDGET_LEAVE_GROUP } from "../src/lark/approvalForm";
 import { dateStrToMs } from "../src/repo/fields";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -28,6 +28,8 @@ function createMemoryKv(): KVNamespace {
 
 const CODE_REMOTE = "72FA0E8B-4446-4E4B-8D05-66F151CE604C";
 const CODE_LEAVE = "72A5FBFF-7F4C-4233-A0E5-E421E1E6276D";
+const CODE_LATE = "B7D5CDAA-2BA8-4885-925D-F0AE035CE922";
+const CODE_EARLY = "715C9766-AAFE-499A-9182-A415ECA818D9";
 
 function makeEnv(): Env {
   return {
@@ -48,6 +50,8 @@ function makeEnv(): Env {
     TABLE_PARSELOG: "tbl_pl",
     APPROVAL_CODE_REMOTE: CODE_REMOTE,
     APPROVAL_CODE_LEAVE: CODE_LEAVE,
+    APPROVAL_CODE_LATE: CODE_LATE,
+    APPROVAL_CODE_EARLY: CODE_EARLY,
   };
 }
 
@@ -172,17 +176,21 @@ describe("handleApprovalEvent", () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    const externalLeaveForm = buildForm(
+    const externalLeaveForm = JSON.stringify([
       {
-        type: "leave",
-        start: "2026-11-27",
-        startPart: "full",
-        end: "2026-11-30",
-        endPart: "full",
-        reason: "SENSITIVE_MEDICAL_REASON",
+        id: WIDGET_LEAVE_GROUP,
+        type: "leaveGroupV2",
+        value: {
+          start: "2026-11-26T17:00:00Z",
+          end: "2026-11-30T17:00:00Z",
+          interval: "2",
+          unit: "DAY",
+          name: "Annual leave",
+          reason: "SENSITIVE_MEDICAL_REASON",
+          timezoneOffset: -420,
+        },
       },
-      2,
-    );
+    ]);
 
     const externalSickForm = JSON.stringify([
       {

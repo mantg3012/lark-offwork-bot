@@ -2,9 +2,18 @@ import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG } from "../src/domain/types";
 import { createLarkClient } from "../src/lark/client";
 import { CONFIG_CACHE_KEY, createConfigRepo } from "../src/repo/config";
-import { createEmployeesRepo } from "../src/repo/employees";
+import {
+  createEmployeesRepo,
+  EMPLOYEE_ACTIVE_CACHE_TTL_SEC,
+  EMPLOYEE_INACTIVE_CACHE_TTL_SEC,
+  employeeCacheKey,
+} from "../src/repo/employees";
 import { dateStrToMs, msToDateStr } from "../src/repo/fields";
-import { createHolidaysRepo } from "../src/repo/holidays";
+import {
+  createHolidaysRepo,
+  HOLIDAYS_CACHE_TTL_SEC,
+  holidaysCacheKey,
+} from "../src/repo/holidays";
 import { createLedgerRepo } from "../src/repo/ledger";
 import { createParseLogRepo } from "../src/repo/parselog";
 import { createRequestsRepo } from "../src/repo/requests";
@@ -77,7 +86,165 @@ describe("employees repo", () => {
       name: "Nguyen Van A",
       probationPassDate: "2026-03-10",
       active: true,
+      leaveExempt: false,
     });
+  });
+
+  it("maps leave_exempt checkbox true/missing and updates employee without touching active", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          code: 0,
+          data: {
+            items: [
+              {
+                record_id: "rec_emp_2",
+                fields: {
+                  open_id: "ou_leader",
+                  name: "Leader A",
+                  probation_pass_date: dateStrToMs("2024-01-01"),
+                  active: true,
+                  leave_exempt: true,
+                },
+              },
+            ],
+            has_more: false,
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          code: 0,
+          data: {
+            records: [
+              {
+                record_id: "rec_emp_2",
+                fields: {
+                  open_id: "ou_leader",
+                  name: "Leader B",
+                  probation_pass_date: null,
+                  active: true,
+                  leave_exempt: true,
+                },
+              },
+            ],
+          },
+        }),
+      );
+
+    const client = createLarkClient("https://open.larksuite.com", "t-1", fetchMock);
+    const repo = createEmployeesRepo(client, "app_1", "tbl_emp");
+
+    const emp = await repo.getByOpenId("ou_leader");
+    expect(emp?.leaveExempt).toBe(true);
+
+    const updated = await repo.update("rec_emp_2", {
+      name: "Leader B",
+      probationPassDate: null,
+      leaveExempt: true,
+    });
+    expect(updated).toEqual({
+      recordId: "rec_emp_2",
+      openId: "ou_leader",
+      name: "Leader B",
+      probationPassDate: null,
+      active: true,
+      leaveExempt: true,
+    });
+
+    const updateBody = JSON.parse(fetchMock.mock.calls[1][1]?.body as string);
+    expect(updateBody.records[0]).toEqual({
+      record_id: "rec_emp_2",
+      fields: {
+        name: "Leader B",
+        probation_pass_date: null,
+        leave_exempt: true,
+      },
+    });
+    expect(updateBody.records[0].fields.active).toBeUndefined();
+  });
+
+  it("caches active employee in KV for 300s and skips Base on second call", async () => {
+    const kv = createMemoryKv();
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      jsonResponse({
+        code: 0,
+        data: {
+          items: [
+            {
+              record_id: "rec_emp_c1",
+              fields: {
+                open_id: "ou_cached",
+                name: "Cached User",
+                probation_pass_date: dateStrToMs("2025-06-01"),
+                active: true,
+                leave_exempt: true,
+              },
+            },
+          ],
+          has_more: false,
+        },
+      }),
+    );
+    const client = createLarkClient("https://open.larksuite.com", "t-1", fetchMock);
+    const repo = createEmployeesRepo(client, "app_1", "tbl_emp", "Asia/Ho_Chi_Minh", kv);
+
+    const emp1 = await repo.getByOpenId("ou_cached");
+    const emp2 = await repo.getByOpenId("ou_cached");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(emp2).toEqual(emp1);
+    const entry = kv.store.get(employeeCacheKey("ou_cached"));
+    expect(entry?.ttl).toBe(EMPLOYEE_ACTIVE_CACHE_TTL_SEC);
+    expect(entry?.ttl).toBe(300);
+    expect(JSON.parse(entry!.value)).toEqual({
+      recordId: "rec_emp_c1",
+      openId: "ou_cached",
+      name: "Cached User",
+      probationPassDate: "2025-06-01",
+      active: true,
+      leaveExempt: true,
+    });
+  });
+
+  it("caches inactive and missing employees in KV with 60s TTL", async () => {
+    const kv = createMemoryKv();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          code: 0,
+          data: {
+            items: [
+              {
+                record_id: "rec_inact",
+                fields: { open_id: "ou_inact", name: "Inactive", active: false },
+              },
+            ],
+            has_more: false,
+          },
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ code: 0, data: { items: [], has_more: false } }));
+
+    const client = createLarkClient("https://open.larksuite.com", "t-1", fetchMock);
+    const repo = createEmployeesRepo(client, "app_1", "tbl_emp", "Asia/Ho_Chi_Minh", kv);
+
+    const inact1 = await repo.getByOpenId("ou_inact");
+    const inact2 = await repo.getByOpenId("ou_inact");
+    expect(inact1?.active).toBe(false);
+    expect(inact2).toEqual(inact1);
+    expect(kv.store.get(employeeCacheKey("ou_inact"))?.ttl).toBe(EMPLOYEE_INACTIVE_CACHE_TTL_SEC);
+    expect(kv.store.get(employeeCacheKey("ou_inact"))?.ttl).toBe(60);
+
+    const missing1 = await repo.getByOpenId("ou_missing");
+    const missing2 = await repo.getByOpenId("ou_missing");
+    expect(missing1).toBeNull();
+    expect(missing2).toBeNull();
+    expect(kv.store.get(employeeCacheKey("ou_missing"))?.ttl).toBe(60);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -286,6 +453,46 @@ describe("holidays, config, and parselog repos", () => {
     expect(set).toEqual(new Set(["2026-01-01"]));
   });
 
+  it("holidays listYears caches per year in KV for 6h and skips Base on cache hit", async () => {
+    const kv = createMemoryKv();
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      jsonResponse({
+        code: 0,
+        data: {
+          items: [
+            { record_id: "h1", fields: { date: dateStrToMs("2026-01-01"), name: "Tết DL" } },
+            { record_id: "h2", fields: { date: dateStrToMs("2026-04-30"), name: "30/4" } },
+            { record_id: "h3", fields: { date: dateStrToMs("2027-01-01"), name: "Tết DL 2027" } },
+          ],
+          has_more: false,
+        },
+      }),
+    );
+    const client = createLarkClient("https://open.larksuite.com", "t-1", fetchMock);
+    const repo = createHolidaysRepo(client, "app_1", "tbl_hol", "Asia/Ho_Chi_Minh", kv);
+
+    const y2026First = await repo.listYears([2026]);
+    expect(y2026First).toEqual(new Set(["2026-01-01", "2026-04-30"]));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(kv.store.get(holidaysCacheKey(2026))?.ttl).toBe(HOLIDAYS_CACHE_TTL_SEC);
+    expect(kv.store.get(holidaysCacheKey(2026))?.ttl).toBe(21600);
+
+    // Second call for 2026 hits KV cache without calling Base
+    const y2026Second = await repo.listYears([2026]);
+    expect(y2026Second).toEqual(y2026First);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Requesting [2026, 2027] fetches Base once for missing 2027, then subsequent [2026, 2027] is fully cached
+    const both1 = await repo.listYears([2026, 2027]);
+    expect(both1).toEqual(new Set(["2026-01-01", "2026-04-30", "2027-01-01"]));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(kv.store.get(holidaysCacheKey(2027))?.ttl).toBe(21600);
+
+    const both2 = await repo.listYears([2026, 2027]);
+    expect(both2).toEqual(both1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("config repo fills missing keys from DEFAULT_CONFIG and caches in KV for 10 minutes", async () => {
     const kv = createMemoryKv();
     const fetchMock = vi.fn<typeof fetch>(async () =>
@@ -314,6 +521,55 @@ describe("holidays, config, and parselog repos", () => {
     expect(cfg2).toEqual(cfg1);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(kv.store.get(CONFIG_CACHE_KEY)?.ttl).toBe(600);
+  });
+
+  it("config repo parses ADVANCE_LEAVE, CARRYOVER_EXPIRY, and CARRYOVER_BASE_YEAR with safe fallbacks", async () => {
+    const kv = createMemoryKv();
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      jsonResponse({
+        code: 0,
+        data: {
+          items: [
+            { record_id: "c1", fields: { key: "ADVANCE_LEAVE", value: "false" } },
+            { record_id: "c2", fields: { key: "CARRYOVER_EXPIRY", value: "04-30" } },
+            { record_id: "c3", fields: { key: "CARRYOVER_BASE_YEAR", value: "2027" } },
+          ],
+          has_more: false,
+        },
+      }),
+    );
+    const client = createLarkClient("https://open.larksuite.com", "t-1", fetchMock);
+    const repo = createConfigRepo(client, "app_1", "tbl_cfg", kv);
+
+    expect(await repo.getPolicyConfig()).toEqual({
+      ...DEFAULT_CONFIG,
+      advanceLeave: false,
+      carryoverExpiry: "04-30",
+      carryoverBaseYear: 2027,
+    });
+
+    // Invalid values fall back to DEFAULT_CONFIG
+    const kv2 = createMemoryKv();
+    const badFetch = vi.fn<typeof fetch>(async () =>
+      jsonResponse({
+        code: 0,
+        data: {
+          items: [
+            { record_id: "c1", fields: { key: "ADVANCE_LEAVE", value: "maybe" } },
+            { record_id: "c2", fields: { key: "CARRYOVER_EXPIRY", value: "02-30" } },
+            { record_id: "c3", fields: { key: "CARRYOVER_BASE_YEAR", value: "not-a-year" } },
+          ],
+          has_more: false,
+        },
+      }),
+    );
+    const repo2 = createConfigRepo(
+      createLarkClient("https://open.larksuite.com", "t-1", badFetch),
+      "app_1",
+      "tbl_cfg",
+      kv2,
+    );
+    expect(await repo2.getPolicyConfig()).toEqual(DEFAULT_CONFIG);
   });
 
   it("parselog writes text/results without any open_id", async () => {

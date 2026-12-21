@@ -28,6 +28,9 @@ export interface PolicyConfig {
   accrualTiming: "start" | "end";
   probationCutoffDay: number;   // 15
   reservePendingLeave: boolean; // true
+  advanceLeave: boolean;        // true
+  carryoverExpiry: string;      // "03-31" (MM-DD)
+  carryoverBaseYear: number;    // 2026
 }
 
 export const DEFAULT_CONFIG: PolicyConfig = {
@@ -37,4 +40,7 @@ export const DEFAULT_CONFIG: PolicyConfig = {
   accrualTiming: "start",
   probationCutoffDay: 15,
   reservePendingLeave: true,
+  advanceLeave: true,
+  carryoverExpiry: "03-31",
+  carryoverBaseYear: 2026,
 };

@@ -77,6 +77,8 @@ function makeValidEnv(overrides: Partial<Env> = {}): Env {
     TABLE_PARSELOG: "tbl_pl",
     APPROVAL_CODE_REMOTE: "72FA0E8B-4446-4E4B-8D05-66F151CE604C",
     APPROVAL_CODE_LEAVE: "72A5FBFF-7F4C-4233-A0E5-E421E1E6276D",
+    APPROVAL_CODE_LATE: "B7D5CDAA-2BA8-4885-925D-F0AE035CE922",
+    APPROVAL_CODE_EARLY: "715C9766-AAFE-499A-9182-A415ECA818D9",
     ...overrides,
   };
 }
@@ -806,7 +808,7 @@ describe("handleImMessage", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    // Today = 2026-11-26 (month 11, accrued = 11, used = 2.5, remaining = 8.5, pending = 1)
+    // Today = 2026-11-26 (advanceLeave=true -> quota = 12, used = 2.5, remaining = 9.5, pending = 1)
     // Remote Nov 2026: approved = 1.5 / 5, pending = 0.5, remaining = 3.5
     await handleImMessage({ openId: "ou_active", text: "/phep" }, env, {
       fetchFn: fetchMock,
@@ -816,13 +818,118 @@ describe("handleImMessage", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0].msgType).toBe("interactive");
     const cardStr = sent[0].content;
-    expect(cardStr).toContain("8.5 ngày");
-    expect(cardStr).toContain("11 / 12 ngày");
+    expect(cardStr).toContain("Phép năm 2026: 12 ngày");
+    expect(cardStr).toContain("9.5 ngày");
     expect(cardStr).toContain("2.5 ngày");
     expect(cardStr).toContain("Đang chờ duyệt: 1 ngày");
     expect(cardStr).toContain("1.5 / 5 ngày");
     expect(cardStr).toContain("Đang chờ duyệt: 0.5 ngày");
     expect(cardStr).toContain("Còn lại: 3.5 ngày");
+    expect(cardStr).not.toContain("tích lũy");
+  });
+
+  it("handles /phep in 2027 by loading 2026+2027 ledgers in parallel and displaying carryover", async () => {
+    const sent: string[] = [];
+    const queriedYears: number[] = [];
+    const env = makeValidEnv();
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+      }
+      if (url.includes("/tbl_emp/records/search")) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [
+              {
+                record_id: "r_emp",
+                fields: {
+                  open_id: "ou_carry",
+                  name: "Carry User",
+                  probation_pass_date: dateStrToMs("2025-12-31"),
+                  active: true,
+                },
+              },
+            ],
+            has_more: false,
+          },
+        });
+      }
+      if (url.includes("/tbl_cfg/records/search")) {
+        return jsonResponse({ code: 0, data: { items: [], has_more: false } });
+      }
+      if (url.includes("/tbl_led/records/search")) {
+        const body = JSON.parse(init?.body as string);
+        const yearCond = body.filter.conditions.find(
+          (c: { field_name: string }) => c.field_name === "year",
+        );
+        const y = Number(yearCond?.value?.[0]);
+        queriedYears.push(y);
+        if (y === 2026) {
+          return jsonResponse({
+            code: 0,
+            data: {
+              items: [
+                {
+                  record_id: "l26",
+                  fields: {
+                    request_id: "req26",
+                    open_id: "ou_carry",
+                    type: "leave",
+                    date: dateStrToMs("2026-06-01"),
+                    amount: 9,
+                    year: 2026,
+                    month: 6,
+                    status: "approved",
+                  },
+                },
+              ],
+              has_more: false,
+            },
+          });
+        }
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [
+              {
+                record_id: "l27",
+                fields: {
+                  request_id: "req27",
+                  open_id: "ou_carry",
+                  type: "leave",
+                  date: dateStrToMs("2027-01-15"),
+                  amount: 2,
+                  year: 2027,
+                  month: 1,
+                  status: "approved",
+                },
+              },
+            ],
+            has_more: false,
+          },
+        });
+      }
+      if (url.includes("/im/v1/messages")) {
+        const body = JSON.parse(init?.body as string);
+        sent.push(body.content);
+        return jsonResponse({ code: 0, data: { message_id: "om_carry" } });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    await handleImMessage({ openId: "ou_carry", text: "/phep" }, env, {
+      fetchFn: fetchMock,
+      now: new Date("2027-02-10T02:00:00Z"),
+    });
+
+    expect(queriedYears.sort()).toEqual([2026, 2027]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("Phép năm 2027: 12 ngày");
+    expect(sent[0]).toContain("Phép chuyển từ 2026: còn 1 ngày (hết hạn 31/03/2027)");
+    expect(sent[0]).toContain("13 ngày");
   });
 
   it("handles /help, /nghi, /remote, /don, free-text confirm card + KV draft, and ParseLog on failure", async () => {
@@ -947,5 +1054,555 @@ describe("handleImMessage", () => {
     expect(parseLogs).toHaveLength(1);
     expect(parseLogs[0].text).toBe("xin nghỉ mấy hôm tuần sau");
     expect(parseLogs[0].open_id).toBeUndefined();
+  });
+
+  it("sends pre-filled form card without calling Anthropic when parser returns half_unspecified", async () => {
+    const sent: Array<{ msgType: string; content: string }> = [];
+    const anthropicCalls: string[] = [];
+    const kv = createMemoryKv();
+    const env = makeValidEnv({ KV: kv });
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+      }
+      if (url.includes("/tbl_emp/records/search")) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [
+              {
+                record_id: "r1",
+                fields: {
+                  open_id: "ou_1",
+                  name: "A",
+                  probation_pass_date: dateStrToMs("2025-01-01"),
+                  active: true,
+                },
+              },
+            ],
+            has_more: false,
+          },
+        });
+      }
+      if (url.includes("api.anthropic.com")) {
+        anthropicCalls.push(url);
+        throw new Error("Should not call Anthropic API for half_unspecified");
+      }
+      if (url.includes("/im/v1/messages")) {
+        const body = JSON.parse(init?.body as string);
+        sent.push({ msgType: body.msg_type, content: body.content });
+        return jsonResponse({ code: 0, data: { message_id: "om_1" } });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const now = new Date("2026-11-26T02:00:00Z"); // Thu 2026-11-26
+    await handleImMessage({ openId: "ou_1", text: "mai cho em ở nhà nửa ngày nhé" }, env, {
+      fetchFn: fetchMock,
+      now,
+    });
+    await handleImMessage({ openId: "ou_1", text: "mai em nghỉ nửa ngày" }, env, {
+      fetchFn: fetchMock,
+      now,
+    });
+
+    expect(anthropicCalls).toHaveLength(0);
+    expect(sent).toHaveLength(2);
+
+    const remoteCard = JSON.parse(sent[0].content);
+    expect(sent[0].msgType).toBe("interactive");
+    expect(remoteCard.header.title.content).toBe("Tạo đơn Remote");
+    expect(sent[0].content).toContain("2026-11-27");
+    expect(sent[0].content).toContain(
+      "Bạn muốn remote buổi sáng hay buổi chiều? Chọn buổi rồi bấm Xem lại nhé.",
+    );
+
+    const leaveCard = JSON.parse(sent[1].content);
+    expect(sent[1].msgType).toBe("interactive");
+    expect(leaveCard.header.title.content).toBe("Tạo đơn Nghỉ phép");
+    expect(sent[1].content).toContain("2026-11-27");
+    expect(sent[1].content).toContain(
+      "Bạn muốn nghỉ buổi sáng hay buổi chiều? Chọn buổi rồi bấm Xem lại nhé.",
+    );
+
+    const draftKeys = [...kv.store.keys()].filter((k) => k.startsWith("draft:"));
+    expect(draftKeys).toHaveLength(2);
+    const drafts = draftKeys.map((k) => JSON.parse(kv.store.get(k)!.value));
+    expect(drafts).toEqual(
+      expect.arrayContaining([
+        {
+          openId: "ou_1",
+          source: "form",
+          req: {
+            type: "remote",
+            start: "2026-11-27",
+            startPart: "morning",
+            end: "2026-11-27",
+            endPart: "morning",
+          },
+        },
+        {
+          openId: "ou_1",
+          source: "form",
+          req: {
+            type: "leave",
+            start: "2026-11-27",
+            startPart: "morning",
+            end: "2026-11-27",
+            endPart: "morning",
+          },
+        },
+      ]),
+    );
+  });
+
+  it("calls AI fallback for no_type and ambiguous messages, but not for /phep or text > 300 chars", async () => {
+    const aiPrompts: string[] = [];
+    const sent: Array<{ msgType: string; content: string }> = [];
+    const kv = createMemoryKv();
+    const env = makeValidEnv({ KV: kv });
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+      }
+      if (url.includes("/tbl_emp/records/search")) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [
+              {
+                record_id: "r1",
+                fields: {
+                  open_id: "ou_ai",
+                  name: "AI User",
+                  probation_pass_date: dateStrToMs("2025-01-01"),
+                  active: true,
+                },
+              },
+            ],
+            has_more: false,
+          },
+        });
+      }
+      if (url.includes("/tbl_cfg/records/search")) {
+        return jsonResponse({ code: 0, data: { items: [], has_more: false } });
+      }
+      if (url.includes("/tbl_hol/records/search")) {
+        return jsonResponse({ code: 0, data: { items: [], has_more: false } });
+      }
+      if (url.includes("/tbl_led/records/search")) {
+        return jsonResponse({ code: 0, data: { items: [], has_more: false } });
+      }
+      if (url.includes("/tbl_pl/records/batch_create")) {
+        return jsonResponse({ code: 0, data: { records: [{ record_id: "pl1", fields: {} }] } });
+      }
+      if (url.includes("api.anthropic.com/v1/messages")) {
+        const body = JSON.parse(init?.body as string);
+        const prompt = body.messages[0].content as string;
+        aiPrompts.push(prompt);
+        if (prompt.includes("ở với con")) {
+          return jsonResponse({
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  type: "leave",
+                  start: "2026-11-27",
+                  startPart: "full",
+                  end: "2026-11-27",
+                  endPart: "full",
+                  reason: "ở với con",
+                }),
+              },
+            ],
+          });
+        }
+        return jsonResponse({ content: [{ type: "text", text: JSON.stringify({ unclear: true }) }] });
+      }
+      if (url.includes("/im/v1/messages")) {
+        const body = JSON.parse(init?.body as string);
+        sent.push({ msgType: body.msg_type, content: body.content });
+        return jsonResponse({ code: 0, data: { message_id: "om_1" } });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const now = new Date("2026-11-26T02:00:00Z");
+
+    // 1. no_type -> calls AI and sends confirm card + saves draft
+    await handleImMessage({ openId: "ou_ai", text: "mai cho em ở với con nhé" }, env, {
+      fetchFn: fetchMock,
+      now,
+    });
+    // 2. ambiguous -> calls AI
+    await handleImMessage({ openId: "ou_ai", text: "xin nghỉ mấy hôm tuần sau" }, env, {
+      fetchFn: fetchMock,
+      now,
+    });
+    // 3. /phep -> must NOT call AI
+    await handleImMessage({ openId: "ou_ai", text: "/phep" }, env, {
+      fetchFn: fetchMock,
+      now,
+    });
+    // 4. text > 300 chars -> must NOT call AI
+    await handleImMessage({ openId: "ou_ai", text: `mai ${"a".repeat(300)}` }, env, {
+      fetchFn: fetchMock,
+      now,
+    });
+    // 5. unknown slash command -> must NOT call AI
+    await handleImMessage({ openId: "ou_ai", text: "/unknown" }, env, {
+      fetchFn: fetchMock,
+      now,
+    });
+
+    expect(aiPrompts).toEqual(["mai cho em ở với con nhé", "xin nghỉ mấy hôm tuần sau"]);
+    expect(sent[0].msgType).toBe("interactive");
+    expect(sent[0].content).toContain("Xác nhận đơn Nghỉ phép");
+    expect(sent[0].content).toContain("2026-11-27");
+    expect(sent[1].msgType).toBe("text");
+    expect(sent[2].msgType).toBe("interactive");
+    expect(sent[3].msgType).toBe("text");
+    expect(sent[4].msgType).toBe("text");
+  });
+
+  it("discards AI result and replies inactive when user is inactive on free-text message", async () => {
+    const sent: string[] = [];
+    const kv = createMemoryKv();
+    const env = makeValidEnv({ KV: kv });
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+      }
+      if (url.includes("/tbl_emp/records/search")) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [{ record_id: "r1", fields: { open_id: "ou_off", name: "Off", active: false } }],
+            has_more: false,
+          },
+        });
+      }
+      if (url.includes("/tbl_cfg/records/search") || url.includes("/tbl_hol/records/search") || url.includes("/tbl_led/records/search")) {
+        return jsonResponse({ code: 0, data: { items: [], has_more: false } });
+      }
+      if (url.includes("api.anthropic.com/v1/messages")) {
+        return jsonResponse({
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                type: "leave",
+                start: "2026-11-27",
+                startPart: "full",
+                end: "2026-11-27",
+                endPart: "full",
+              }),
+            },
+          ],
+        });
+      }
+      if (url.includes("/im/v1/messages")) {
+        const body = JSON.parse(init?.body as string);
+        sent.push(JSON.parse(body.content).text);
+        return jsonResponse({ code: 0, data: { message_id: "om_1" } });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    await handleImMessage({ openId: "ou_off", text: "mai cho em ở với con nhé" }, env, {
+      fetchFn: fetchMock,
+      now: new Date("2026-11-26T02:00:00Z"),
+    });
+
+    expect(sent).toEqual([inactiveUserReply("ou_off")]);
+    expect([...kv.store.keys()].filter((k) => k.startsWith("draft:"))).toHaveLength(0);
+  });
+
+  it("fetches extra year on AI result outside [todayYear, todayYear+1]", async () => {
+    const queriedLedgerYears: number[] = [];
+    const sent: Array<{ msgType: string; content: string }> = [];
+    const env = makeValidEnv();
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+      }
+      if (url.includes("/tbl_emp/records/search")) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [
+              {
+                record_id: "r1",
+                fields: {
+                  open_id: "ou_future",
+                  name: "Future",
+                  probation_pass_date: dateStrToMs("2025-01-01"),
+                  active: true,
+                },
+              },
+            ],
+            has_more: false,
+          },
+        });
+      }
+      if (url.includes("/tbl_cfg/records/search") || url.includes("/tbl_hol/records/search")) {
+        return jsonResponse({ code: 0, data: { items: [], has_more: false } });
+      }
+      if (url.includes("/tbl_led/records/search")) {
+        const body = JSON.parse(init?.body as string);
+        const yearCond = body.filter.conditions.find(
+          (c: { field_name: string }) => c.field_name === "year",
+        );
+        queriedLedgerYears.push(Number(yearCond?.value?.[0]));
+        return jsonResponse({ code: 0, data: { items: [], has_more: false } });
+      }
+      if (url.includes("api.anthropic.com/v1/messages")) {
+        return jsonResponse({
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                type: "remote",
+                start: "2028-01-05",
+                startPart: "full",
+                end: "2028-01-05",
+                endPart: "full",
+              }),
+            },
+          ],
+        });
+      }
+      if (url.includes("/im/v1/messages")) {
+        const body = JSON.parse(init?.body as string);
+        sent.push({ msgType: body.msg_type, content: body.content });
+        return jsonResponse({ code: 0, data: { message_id: "om_1" } });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    await handleImMessage({ openId: "ou_future", text: "cho em làm xa đầu 2028 nhé" }, env, {
+      fetchFn: fetchMock,
+      now: new Date("2026-11-26T02:00:00Z"),
+    });
+
+    expect(queriedLedgerYears.sort()).toEqual([2026, 2027, 2028]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].content).toContain("2028-01-05");
+  });
+
+  it("keeps rule-ok Base fetch count <= baseline (4 cold, 1 warm) and saves draft before returning", async () => {
+    const kv = createMemoryKv();
+    const env = makeValidEnv({ KV: kv });
+    const baseUrls: string[] = [];
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.includes("/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+      }
+      if (url.includes("/bitable/")) {
+        baseUrls.push(url);
+      }
+      if (url.includes("/tbl_emp/records/search")) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [
+              {
+                record_id: "r1",
+                fields: {
+                  open_id: "ou_fast",
+                  name: "Fast",
+                  probation_pass_date: dateStrToMs("2025-01-01"),
+                  active: true,
+                },
+              },
+            ],
+            has_more: false,
+          },
+        });
+      }
+      if (url.includes("/tbl_cfg/records/search") || url.includes("/tbl_hol/records/search") || url.includes("/tbl_led/records/search")) {
+        return jsonResponse({ code: 0, data: { items: [], has_more: false } });
+      }
+      if (url.includes("/im/v1/messages")) {
+        return jsonResponse({ code: 0, data: { message_id: "om_1" } });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const now = new Date("2026-11-26T02:00:00Z");
+
+    // Cold cache: 4 Base calls (emp + cfg + hol + led)
+    await handleImMessage({ openId: "ou_fast", text: "mai mình remote" }, env, {
+      fetchFn: fetchMock,
+      now,
+    });
+    expect(baseUrls).toHaveLength(4);
+    expect([...kv.store.keys()].filter((k) => k.startsWith("draft:"))).toHaveLength(1);
+
+    // Warm cache: only 1 Base call (ledger) — emp, cfg, hol all hit KV cache
+    baseUrls.length = 0;
+    await handleImMessage({ openId: "ou_fast", text: "mai mình remote" }, env, {
+      fetchFn: fetchMock,
+      now,
+    });
+    expect(baseUrls).toHaveLength(1);
+    expect(baseUrls[0]).toContain("/tbl_led/");
+    expect([...kv.store.keys()].filter((k) => k.startsWith("draft:"))).toHaveLength(2);
+  });
+
+  it("logs ai_fallback JSON lines with required fields and without user text, reason, or dates", async () => {
+    const kv = createMemoryKv();
+    const env = makeValidEnv({ KV: kv });
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    try {
+      const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/auth/v3/tenant_access_token/internal")) {
+          return jsonResponse({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+        }
+        if (url.includes("/tbl_emp/records/search")) {
+          return jsonResponse({
+            code: 0,
+            data: {
+              items: [
+                {
+                  record_id: "r1",
+                  fields: {
+                    open_id: "ou_log",
+                    name: "Log User",
+                    probation_pass_date: dateStrToMs("2025-01-01"),
+                    active: true,
+                  },
+                },
+              ],
+              has_more: false,
+            },
+          });
+        }
+        if (
+          url.includes("/tbl_cfg/records/search") ||
+          url.includes("/tbl_hol/records/search") ||
+          url.includes("/tbl_led/records/search")
+        ) {
+          return jsonResponse({ code: 0, data: { items: [], has_more: false } });
+        }
+        if (url.includes("/tbl_pl/records/batch_create")) {
+          return jsonResponse({ code: 0, data: { records: [{ record_id: "pl1", fields: {} }] } });
+        }
+        if (url.includes("api.anthropic.com/v1/messages")) {
+          const body = JSON.parse(init?.body as string);
+          const prompt = body.messages[0].content as string;
+          if (prompt.includes("bí mật")) {
+            return jsonResponse({
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    type: "leave",
+                    start: "2026-12-01",
+                    startPart: "full",
+                    end: "2026-12-01",
+                    endPart: "full",
+                    reason: "lý do riêng tư",
+                  }),
+                },
+              ],
+            });
+          }
+          if (prompt.includes("lỗi server")) {
+            return new Response(JSON.stringify({ error: "server" }), { status: 503 });
+          }
+          return jsonResponse({ content: [{ type: "text", text: JSON.stringify({ unclear: true }) }] });
+        }
+        if (url.includes("/im/v1/messages")) {
+          return jsonResponse({ code: 0, data: { message_id: "om_1" } });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+
+      const now = new Date("2026-11-27T02:00:00Z");
+
+      // Rule-parsed message should NOT emit ai_fallback log
+      await handleImMessage({ openId: "ou_log", text: "remote ngày 1 tháng 12" }, env, {
+        fetchFn: fetchMock,
+        now,
+      });
+
+      // 1. no_type -> AI ok
+      await handleImMessage({ openId: "ou_log", text: "mai cho em ở với con việc bí mật nhé" }, env, {
+        fetchFn: fetchMock,
+        now,
+      });
+      // 2. ambiguous -> AI unclear
+      await handleImMessage({ openId: "ou_log", text: "xin nghỉ mấy hôm tuần sau" }, env, {
+        fetchFn: fetchMock,
+        now,
+      });
+      // 3. time_ambiguous -> AI error (HTTP 503)
+      await handleImMessage({ openId: "ou_log", text: "đi trễ lúc 7h lỗi server" }, env, {
+        fetchFn: fetchMock,
+        now,
+      });
+
+      const aiLogs = logSpy.mock.calls
+        .map((args) => {
+          try {
+            return JSON.parse(String(args[0])) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .filter((entry): entry is Record<string, unknown> => entry?.action === "ai_fallback");
+
+      expect(aiLogs).toHaveLength(3);
+      expect(aiLogs[0]).toMatchObject({
+        action: "ai_fallback",
+        ruleReason: "no_type",
+        result: "ok",
+        type: "leave",
+      });
+      expect(typeof aiLogs[0].ms).toBe("number");
+
+      expect(aiLogs[1]).toMatchObject({
+        action: "ai_fallback",
+        ruleReason: "ambiguous",
+        result: "unclear",
+      });
+      expect(aiLogs[1].type).toBeUndefined();
+      expect(typeof aiLogs[1].ms).toBe("number");
+
+      expect(aiLogs[2]).toMatchObject({
+        action: "ai_fallback",
+        ruleReason: "time_ambiguous",
+        result: "error",
+        status: 503,
+      });
+      expect(typeof aiLogs[2].ms).toBe("number");
+
+      const serialized = JSON.stringify(aiLogs);
+      for (const forbidden of ["bí mật", "lý do riêng tư", "mấy hôm", "lỗi server", "2026-12-01", "ou_log"]) {
+        expect(serialized).not.toContain(forbidden);
+      }
+      for (const entry of aiLogs) {
+        expect(entry).not.toHaveProperty("text");
+        expect(entry).not.toHaveProperty("reason");
+        expect(entry).not.toHaveProperty("date");
+        expect(entry).not.toHaveProperty("start");
+        expect(entry).not.toHaveProperty("end");
+      }
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 });

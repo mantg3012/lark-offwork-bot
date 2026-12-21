@@ -1,11 +1,13 @@
-import type { LeaveRequestRecord } from "../repo/requests";
+import { isTimeRequestType, type LeaveRequestRecord } from "../repo/requests";
 import {
   buttonRow,
   callbackButton,
   createCard,
   divider,
+  formatDateDdMm,
   formatRangeVi,
   formatStatusVi,
+  formatTimeShort,
   formatTypeVi,
   type LarkCard,
   markdown,
@@ -28,9 +30,12 @@ export function buildRequestsCard(props: RequestsCardProps): LarkCard {
   const elements: Record<string, unknown>[] = [];
 
   displayed.forEach((req, idx) => {
+    const detailLine = isTimeRequestType(req.type)
+      ? `${formatTypeVi(req.type)} ${formatDateDdMm(req.startDate)} – ${req.type === "late" ? "đến" : "về"} ${formatTimeShort(req.time ?? "")}, ${req.minutes ?? 0} phút`
+      : `${formatRangeVi(req.startDate, req.startPart ?? "full", req.endDate, req.endPart ?? "full")} (${req.totalDays} ngày)`;
     const lines = [
       `**${formatTypeVi(req.type)}** · ${formatStatusVi(req.status)}`,
-      `${formatRangeVi(req.startDate, req.startPart, req.endDate, req.endPart)} (${req.totalDays} ngày)`,
+      detailLine,
     ];
     if (req.reason) {
       lines.push(`Lý do: ${req.reason}`);

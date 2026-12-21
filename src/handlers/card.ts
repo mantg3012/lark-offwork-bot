@@ -1,21 +1,17 @@
 /**
  * Subrequest budget per flow (Cloudflare Free limit = 50 fetch subrequests; target <= ~25):
- * - card `submit`:          0-1 (token) + 1 (employee) + 0-1 (config) + 1 (holidays) + 1-2 (ledger)
- *                           + 1 (createInstance) + 1 (requests.create) + 1 (ledger.createForRequest)
- *                           + 1 (updateCard) = 7-10 fetch subrequests (+ ~5 KV ops).
- * - card `review`:          0-1 (token) + 1 (employee) + 0-1 (config) + 1 (holidays) + 1-2 (ledger)
- *                           + 1 (updateCard) = 4-7 fetch subrequests (+ ~4 KV ops).
- * - card `edit`:            0 fetch subrequests (1 KV get).
- * - card `cancel_draft`:    0 fetch subrequests (1 KV get + 1 KV delete).
- * - card `cancel_request`:  0-1 (token) + 1 (employee) + 1 (requests.listByOpenId) + 1 (cancelInstance)
- *                           + 2 (requests.updateStatus) + 2 (ledger.updateStatusByRequestId)
- *                           + 1 (updateCard) = 8-9 fetch subrequests (+ ~3 KV ops).
- * - message free-text:      0-1 (token) + 1 (employee) + 0-1 (AI) + 0-1 (config) + 1 (holidays)
- *                           + 1-2 (ledger) + 1 (sendCard) = 5-8 fetch subrequests.
- * - approval event (known): 0-1 (token) + 1 (getByInstanceCode) + 2 (requests.updateStatus)
- *                           + 2 (ledger.updateStatusByRequestId) + 1 (sendCard DM) = 6-7 fetch subrequests.
- * - approval event (ext):   0-1 (token) + 1 (getByInstanceCode) + 1 (getInstance) + 1 (holidays)
- *                           + 1 (requests.create) + 1 (ledger.createForRequest) = 5-6 fetch subrequests.
+ * - card `submit` (leave/remote): 0-1 (token) + 1 (employee) + 0-1 (config) + 1 (holidays) + 1-2 (ledger)
+ *                                 + 1 (createInstance) + 1 (requests.create) + 1 (ledger.createForRequest)
+ *                                 + 1 (updateCard) = 7-10 fetch subrequests (+ ~5 KV ops).
+ * - card `submit` (late/early):   0-1 (token) + 1 (employee) + 1 (createInstance) + 1 (requests.create)
+ *                                 + 1 (updateCard) = 4-5 fetch subrequests (+ ~3 KV ops).
+ * - card `review`:                0-1 (token) + 1 (employee) + 0-1 (config) + 1 (holidays) + 1-2 (ledger)
+ *                                 + 1 (updateCard) = 4-7 fetch subrequests (0 for late/early).
+ * - card `edit`:                  0 fetch subrequests (1 KV get).
+ * - card `cancel_draft`:          0 fetch subrequests (1 KV get + 1 KV delete).
+ * - card `cancel_request`:        0-1 (token) + 1 (employee) + 1 (requests.listByOpenId) + 1 (cancelInstance)
+ *                                 + 2 (requests.updateStatus) + 0-2 (ledger.updateStatusByRequestId)
+ *                                 + 1 (updateCard) = 6-9 fetch subrequests (+ ~3 KV ops).
  */
 
 import type { ExecutionContext, KVNamespace } from "@cloudflare/workers-types";
@@ -23,33 +19,49 @@ import {
   buildConfirmCard,
   buildFormCard,
   buildRequestsCard,
+  buildTimeConfirmCard,
+  buildTimeFormCard,
   type CardActionName,
   type LarkCard,
+  type TimeFormInitial,
 } from "../cards";
 import type { Env } from "../config";
 import { parseDate } from "../domain/date";
+import {
+  createTimeRequestFromTime,
+  type TimeKind,
+  type TimeRequest,
+  WORK_END,
+  WORK_START,
+} from "../domain/timeRequest";
 import type { DayPart, ParsedRequest, RequestType } from "../domain/types";
 import { cancelInstance, createInstance } from "../lark/approval";
-import { buildForm } from "../lark/approvalForm";
+import { buildForm, buildTimeForm } from "../lark/approvalForm";
 import { createLarkClient, LarkApiError } from "../lark/client";
 import { updateCard } from "../lark/im";
 import { getCachedTenantAccessToken } from "../lark/token";
 import { createEmployeesRepo } from "../repo/employees";
 import { DEFAULT_TIMEZONE, todayInTimezone } from "../repo/fields";
 import { createLedgerRepo } from "../repo/ledger";
-import { createRequestsRepo } from "../repo/requests";
+import {
+  createRequestsRepo,
+  isTimeRequestType,
+  type StoredRequestType,
+} from "../repo/requests";
 import { extractEventId } from "./message";
 import {
   CANCEL_LOCK_TTL_SEC,
   cancelLockKey,
   deleteDraft,
-  type DraftRecord,
   evaluateRequest,
+  isTimeDraft,
+  type LeaveDraftRecord,
   loadDraft,
   saveDraft,
   SUBMIT_LOCK_TTL_SEC,
   submitLockKey,
   subtractDays,
+  type TimeDraftRecord,
 } from "./requestFlow";
 
 export interface CardActionEvent {
@@ -173,6 +185,16 @@ function extractIsoDate(raw: string | undefined): string | null {
   }
 }
 
+function extractTimeHhMm(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const match = /^(\d{1,2}):(\d{2})/.exec(raw.trim());
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
 function asDayPart(raw: string | undefined, fallback: DayPart = "full"): DayPart {
   if (raw === "morning" || raw === "afternoon" || raw === "full") return raw;
   return fallback;
@@ -181,6 +203,24 @@ function asDayPart(raw: string | undefined, fallback: DayPart = "full"): DayPart
 function asRequestType(raw: string | undefined): RequestType | null {
   if (raw === "leave" || raw === "remote") return raw;
   return null;
+}
+
+function asTimeKind(raw: string | undefined, fallback: TimeKind = "late"): TimeKind {
+  if (raw === "late" || raw === "early") return raw;
+  return fallback;
+}
+
+function approvalCodeForType(type: StoredRequestType, env: Env): string {
+  switch (type) {
+    case "remote":
+      return env.APPROVAL_CODE_REMOTE;
+    case "leave":
+      return env.APPROVAL_CODE_LEAVE;
+    case "late":
+      return env.APPROVAL_CODE_LATE;
+    case "early":
+      return env.APPROVAL_CODE_EARLY;
+  }
 }
 
 function parseFormSubmission(
@@ -253,6 +293,46 @@ function parseFormSubmission(
   };
 }
 
+function parseTimeFormSubmission(
+  formValue: Record<string, string> | undefined,
+  fallbackKind: TimeKind,
+): { ok: true; req: TimeRequest } | { ok: false; message: string; partial: TimeFormInitial } {
+  const kind = asTimeKind(formValue?.kind, fallbackKind);
+  const date = extractIsoDate(formValue?.date);
+  const time = extractTimeHhMm(formValue?.time);
+  const reason = formValue?.reason?.trim() || undefined;
+
+  const partial: TimeFormInitial = {
+    kind,
+    ...(date ? { date } : {}),
+    ...(time ? { time } : {}),
+    ...(reason ? { reason } : {}),
+  };
+
+  if (!date) {
+    return { ok: false, message: "Vui lòng chọn ngày.", partial };
+  }
+  if (!time) {
+    const message = kind === "late" ? "Bạn đến lúc mấy giờ?" : "Bạn về lúc mấy giờ?";
+    return { ok: false, message, partial };
+  }
+
+  const built = createTimeRequestFromTime(kind, date, time, reason);
+  if (!built) {
+    return {
+      ok: false,
+      message: `Giờ dự kiến phải trong khung giờ làm việc ${WORK_START}–${WORK_END} và hợp lệ.`,
+      partial,
+    };
+  }
+
+  if (!built.reason) {
+    return { ok: false, message: "Bạn nhập lý do nhé.", partial };
+  }
+
+  return { ok: true, req: built };
+}
+
 async function releaseKvKey(kv: KVNamespace, key: string): Promise<void> {
   if (typeof kv.delete === "function") {
     await kv.delete(key);
@@ -261,7 +341,7 @@ async function releaseKvKey(kv: KVNamespace, key: string): Promise<void> {
 
 async function runSubmitWork(
   ev: CardActionEvent,
-  draft: DraftRecord,
+  draft: LeaveDraftRecord,
   env: Env,
   today: string,
   timeZone: string,
@@ -304,8 +384,7 @@ async function runSubmitWork(
     return;
   }
 
-  const approvalCode =
-    draft.req.type === "remote" ? env.APPROVAL_CODE_REMOTE : env.APPROVAL_CODE_LEAVE;
+  const approvalCode = approvalCodeForType(draft.req.type, env);
   const form = buildForm(draft.req, evaluated.totalDays);
 
   let instanceCode: string;
@@ -382,6 +461,100 @@ async function runSubmitWork(
   );
 }
 
+async function runTimeSubmitWork(
+  ev: CardActionEvent,
+  draft: TimeDraftRecord,
+  req: TimeRequest,
+  env: Env,
+  timeZone: string,
+  fetchFn: typeof fetch,
+): Promise<void> {
+  const lockKey = submitLockKey(ev.requestId);
+  const token = await getCachedTenantAccessToken(env, fetchFn);
+  const client = createLarkClient(env.LARK_DOMAIN, token, fetchFn);
+
+  const employeesRepo = createEmployeesRepo(client, env.BASE_APP_TOKEN, env.TABLE_EMPLOYEES, timeZone);
+  const employee = await employeesRepo.getByOpenId(ev.operatorOpenId);
+  if (!employee || !employee.active) {
+    await releaseKvKey(env.KV, lockKey);
+    await updateCard(
+      client,
+      ev.openMessageId,
+      buildTimeConfirmCard({
+        requestId: ev.requestId,
+        req,
+        state: "error",
+        errorMessage: "Tài khoản của bạn chưa được kích hoạt cho bot.",
+      }),
+    );
+    return;
+  }
+
+  const approvalCode = approvalCodeForType(req.kind, env);
+  const form = buildTimeForm(req);
+
+  let instanceCode: string;
+  try {
+    instanceCode = await createInstance(client, approvalCode, ev.operatorOpenId, form);
+  } catch (err) {
+    await releaseKvKey(env.KV, lockKey);
+    const errorMessage =
+      err instanceof LarkApiError
+        ? `Không tạo được đơn Approval (mã ${err.code}).`
+        : "Không tạo được đơn Approval, vui lòng thử lại.";
+    console.error(
+      JSON.stringify({
+        action: "create_instance_failed",
+        requestId: ev.requestId,
+        type: req.kind,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    await updateCard(
+      client,
+      ev.openMessageId,
+      buildTimeConfirmCard({
+        requestId: ev.requestId,
+        req,
+        state: "error",
+        errorMessage,
+      }),
+    );
+    return;
+  }
+
+  const requestsRepo = createRequestsRepo(client, env.BASE_APP_TOKEN, env.TABLE_REQUESTS, timeZone);
+
+  // Late/early requests record in Requests only (no Ledger entries, total_days = 0).
+  await requestsRepo.create({
+    requestId: ev.requestId,
+    openId: ev.operatorOpenId,
+    type: req.kind,
+    startDate: req.date,
+    endDate: req.date,
+    totalDays: 0,
+    time: req.time,
+    minutes: req.minutes,
+    reason: req.reason ?? "",
+    status: "pending",
+    approvalInstanceCode: instanceCode,
+    source: draft.source,
+  });
+
+  await deleteDraft(env.KV, ev.requestId);
+
+  await updateCard(
+    client,
+    ev.openMessageId,
+    buildTimeConfirmCard({
+      requestId: ev.requestId,
+      req,
+      state: "submitted",
+      instanceCode,
+    }),
+  );
+}
+
 async function runReviewWork(
   ev: CardActionEvent,
   req: ParsedRequest,
@@ -441,8 +614,7 @@ async function runCancelRequestWork(
     return;
   }
 
-  const approvalCode =
-    target.type === "remote" ? env.APPROVAL_CODE_REMOTE : env.APPROVAL_CODE_LEAVE;
+  const approvalCode = approvalCodeForType(target.type, env);
 
   try {
     await cancelInstance(client, approvalCode, target.approvalInstanceCode, ev.operatorOpenId);
@@ -458,9 +630,11 @@ async function runCancelRequestWork(
     return;
   }
 
-  const ledgerRepo = createLedgerRepo(client, env.BASE_APP_TOKEN, env.TABLE_LEDGER, timeZone);
   await requestsRepo.updateStatus(target.requestId, "canceled");
-  await ledgerRepo.updateStatusByRequestId(target.requestId, "canceled");
+  if (!isTimeRequestType(target.type)) {
+    const ledgerRepo = createLedgerRepo(client, env.BASE_APP_TOKEN, env.TABLE_LEDGER, timeZone);
+    await ledgerRepo.updateStatusByRequestId(target.requestId, "canceled");
+  }
 
   const fromDate = subtractDays(today, 30);
   const refreshed = allUserRequests
@@ -524,34 +698,84 @@ export async function handleCardAction(
 
   if (ev.action === "cancel_draft") {
     await deleteDraft(env.KV, ev.requestId);
+    const canceledCard = isTimeDraft(draft)
+      ? buildTimeConfirmCard({
+          requestId: ev.requestId,
+          req: draft.timeReq,
+          state: "canceled",
+        })
+      : buildConfirmCard({
+          requestId: ev.requestId,
+          req: draft.req,
+          state: "canceled",
+        });
     return {
       toast: { type: "info", content: "Đã hủy nháp." },
       card: {
         type: "raw",
-        data: buildConfirmCard({
-          requestId: ev.requestId,
-          req: draft.req,
-          state: "canceled",
-        }),
+        data: canceledCard,
       },
     };
   }
 
   if (ev.action === "edit") {
+    const formCard = isTimeDraft(draft)
+      ? buildTimeFormCard({
+          requestId: ev.requestId,
+          today,
+          initial: draft.timeReq,
+        })
+      : buildFormCard({
+          requestId: ev.requestId,
+          today,
+          initial: draft.req,
+        });
     return {
       toast: { type: "info", content: "Chỉnh sửa thông tin đơn." },
       card: {
         type: "raw",
-        data: buildFormCard({
-          requestId: ev.requestId,
-          today,
-          initial: draft.req,
-        }),
+        data: formCard,
       },
     };
   }
 
   if (ev.action === "review") {
+    if (isTimeDraft(draft)) {
+      const parsedTimeForm = parseTimeFormSubmission(ev.formValue, draft.timeReq.kind);
+      if (!parsedTimeForm.ok) {
+        return {
+          toast: { type: "error", content: parsedTimeForm.message },
+          card: {
+            type: "raw",
+            data: buildTimeFormCard({
+              requestId: ev.requestId,
+              today,
+              initial: parsedTimeForm.partial,
+              errorMessage: parsedTimeForm.message,
+            }),
+          },
+        };
+      }
+
+      await saveDraft(env.KV, ev.requestId, {
+        draftKind: "time",
+        openId: ev.operatorOpenId,
+        timeReq: parsedTimeForm.req,
+        source: "form",
+      });
+
+      return {
+        toast: { type: "info", content: "Kiểm tra lại thông tin đơn trước khi gửi." },
+        card: {
+          type: "raw",
+          data: buildTimeConfirmCard({
+            requestId: ev.requestId,
+            req: parsedTimeForm.req,
+          }),
+        },
+      };
+    }
+
     const parsedForm = parseFormSubmission(ev.formValue);
     if (!parsedForm.ok) {
       return {
@@ -592,6 +816,71 @@ export async function handleCardAction(
   }
 
   // ev.action === "submit"
+  if (isTimeDraft(draft)) {
+    const validated =
+      draft.timeReq.time && draft.timeReq.reason?.trim()
+        ? createTimeRequestFromTime(
+            draft.timeReq.kind,
+            draft.timeReq.date,
+            draft.timeReq.time,
+            draft.timeReq.reason,
+          )
+        : null;
+    if (!validated || !validated.reason) {
+      const errorMessage = !draft.timeReq.time
+        ? draft.timeReq.kind === "late"
+          ? "Bạn đến lúc mấy giờ?"
+          : "Bạn về lúc mấy giờ?"
+        : "Bạn nhập lý do nhé.";
+      return {
+        toast: { type: "error", content: errorMessage },
+        card: {
+          type: "raw",
+          data: buildTimeFormCard({
+            requestId: ev.requestId,
+            today,
+            initial: draft.timeReq,
+            errorMessage,
+          }),
+        },
+      };
+    }
+
+    const lockKey = submitLockKey(ev.requestId);
+    const existingLock = await env.KV.get(lockKey);
+    if (existingLock !== null) {
+      return {
+        toast: { type: "info", content: "Đơn này đang được gửi hoặc đã gửi rồi." },
+      };
+    }
+    await env.KV.put(lockKey, "1", { expirationTtl: SUBMIT_LOCK_TTL_SEC });
+
+    ctx.waitUntil(
+      runTimeSubmitWork(ev, draft, validated, env, timeZone, fetchFn).catch(async (err) => {
+        await releaseKvKey(env.KV, lockKey);
+        console.error(
+          JSON.stringify({
+            action: "submit_card_error",
+            requestId: ev.requestId,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }),
+    );
+
+    return {
+      toast: { type: "info", content: "Đang gửi đơn lên Lark Approval..." },
+      card: {
+        type: "raw",
+        data: buildTimeConfirmCard({
+          requestId: ev.requestId,
+          req: validated,
+          state: "submitting",
+        }),
+      },
+    };
+  }
+
   const lockKey = submitLockKey(ev.requestId);
   const existingLock = await env.KV.get(lockKey);
   if (existingLock !== null) {

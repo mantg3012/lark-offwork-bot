@@ -35,18 +35,60 @@ describe("Card JSON 2.0 builders", () => {
       totalDays: 0.5,
       summary: {
         kind: "leave",
-        remainingBefore: 8.5,
-        remainingAfter: 8,
+        year: 2026,
+        quota: 12,
+        used: 2.5,
         pending: 1,
-        accrued: 11,
-        annualQuota: 12,
+        carryRemaining: 0,
+        carryExpires: "2026-03-31",
+        remainingBefore: 9.5,
+        remainingAfter: 9,
       },
     });
 
     expect(leaveCard.schema).toBe("2.0");
     expect(leaveCard.header.template).toBe("blue");
-    expect(JSON.stringify(leaveCard)).toContain("Phép sau khi trừ:** 8 ngày");
-    expect(JSON.stringify(leaveCard)).toContain("Khám bệnh");
+    const leaveRaw = JSON.stringify(leaveCard);
+    expect(leaveRaw).toContain("Phép năm 2026: 12 ngày");
+    expect(leaveRaw).toContain("Phép sau khi trừ:** 9 ngày");
+    expect(leaveRaw).toContain("Khám bệnh");
+    expect(leaveRaw).not.toContain("⚠️");
+    expect(leaveRaw).not.toContain("tích lũy");
+    expect(leaveRaw).not.toContain("Phép chuyển từ");
+
+    const warnCard = buildConfirmCard({
+      requestId: "req-warn",
+      req: {
+        type: "leave",
+        start: "2027-02-10",
+        startPart: "full",
+        end: "2027-02-11",
+        endPart: "full",
+      },
+      totalDays: 2,
+      summary: {
+        kind: "leave",
+        year: 2027,
+        quota: 12,
+        used: 13.5,
+        pending: 0,
+        carryRemaining: 1,
+        carryExpires: "2027-03-31",
+        remainingBefore: 0.5,
+        remainingAfter: -1.5,
+        warning: { date: "2027-02-11", shortBy: 1.5 },
+      },
+    });
+    expect(warnCard.header.template).toBe("blue");
+    const warnRaw = JSON.stringify(warnCard);
+    expect(warnRaw).toContain("Phép năm 2027: 12 ngày");
+    expect(warnRaw).toContain("Phép chuyển từ 2026: còn 1 ngày (hết hạn 31/03/2027)");
+    expect(warnRaw).toContain("Phép sau khi trừ:** -1.5 ngày");
+    expect(warnRaw).toContain(
+      "⚠️ Vượt số phép 1.5 ngày (tính đến 11/02/2027). Bạn vẫn gửi đơn được, HR sẽ xem xét.",
+    );
+    expect(warnRaw).not.toContain("tích lũy");
+    expect(collectButtons(warnCard).every((b) => !b.disabled)).toBe(true);
 
     const buttons = collectButtons(leaveCard);
     expect(buttons).toHaveLength(3);
@@ -73,7 +115,34 @@ describe("Card JSON 2.0 builders", () => {
     });
     expect(submittedCard.header.template).toBe("green");
     expect(JSON.stringify(submittedCard)).toContain("INST-99");
+    expect(JSON.stringify(submittedCard)).not.toContain("⚠️");
     expect(collectButtons(submittedCard).every((b) => b.disabled === true)).toBe(true);
+
+    const remoteWarnCard = buildConfirmCard({
+      requestId: "req-remote-warn",
+      req: {
+        type: "remote",
+        start: "2026-03-27",
+        startPart: "full",
+        end: "2026-03-27",
+        endPart: "full",
+      },
+      totalDays: 1,
+      summary: {
+        kind: "remote",
+        year: 2026,
+        month: 3,
+        approved: 5,
+        pending: 0,
+        cap: 5,
+        warning: { year: 2026, month: 3, approved: 5, requested: 1, cap: 5 },
+      },
+    });
+    expect(remoteWarnCard.header.template).toBe("blue");
+    expect(JSON.stringify(remoteWarnCard)).toContain(
+      "⚠️ Vượt giới hạn remote 5 ngày/tháng 03/2026 (đã duyệt 5, xin thêm 1). Bạn vẫn gửi đơn được, quản lý sẽ xem xét.",
+    );
+    expect(collectButtons(remoteWarnCard).every((b) => !b.disabled)).toBe(true);
   });
 
   it("builds (2) form card with form container, pickers, selects, input, and submit button", () => {
@@ -173,20 +242,57 @@ describe("Card JSON 2.0 builders", () => {
     expect(JSON.stringify(approved)).toContain("buổi sáng");
   });
 
-  it("builds (5) /phep balance card", () => {
+  it("builds (5) /phep balance card with and without carryover", () => {
     const card = buildBalanceCard({
       year: 2026,
       month: 11,
-      balance: { accrued: 11, used: 2.5, pending: 1, remaining: 8.5, annualQuota: 12 },
+      balance: {
+        quota: 12,
+        accrued: 12,
+        used: 2.5,
+        pending: 1,
+        carryIn: 0,
+        carryUsed: 0,
+        carryRemaining: 0,
+        carryExpires: "2026-03-31",
+        remaining: 9.5,
+        annualQuota: 12,
+      },
       remote: { approved: 1.5, pending: 0.5 },
       remoteCap: 5,
     });
     expect(card.schema).toBe("2.0");
     const raw = JSON.stringify(card);
-    expect(raw).toContain("8.5 ngày");
-    expect(raw).toContain("11 / 12 ngày");
+    expect(raw).toContain("Phép năm 2026: 12 ngày");
+    expect(raw).toContain("9.5 ngày");
     expect(raw).toContain("1.5 / 5 ngày");
     expect(raw).toContain("Còn lại: 3.5 ngày");
+    expect(raw).not.toContain("tích lũy");
+    expect(raw).not.toContain("Đã tích");
+    expect(raw).not.toContain("Phép chuyển từ");
+
+    const carryCard = buildBalanceCard({
+      year: 2027,
+      month: 2,
+      balance: {
+        quota: 12,
+        accrued: 12,
+        used: 2,
+        pending: 0,
+        carryIn: 3,
+        carryUsed: 2,
+        carryRemaining: 1,
+        carryExpires: "2027-03-31",
+        remaining: 13,
+        annualQuota: 12,
+      },
+      remote: { approved: 0, pending: 0 },
+      remoteCap: 5,
+    });
+    const carryRaw = JSON.stringify(carryCard);
+    expect(carryRaw).toContain("Phép năm 2027: 12 ngày");
+    expect(carryRaw).toContain("Phép chuyển từ 2026: còn 1 ngày (hết hạn 31/03/2027)");
+    expect(carryRaw).toContain("13 ngày");
   });
 
   it("builds (6) /don requests card showing cancel button only for pending requests", () => {

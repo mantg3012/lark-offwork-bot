@@ -33,8 +33,10 @@ export interface CreateLedgerInput {
 
 export interface LedgerRepo {
   listByOpenIdYear(openId: string, year: number): Promise<LedgerRecord[]>;
+  listByRequestId(requestId: string): Promise<LedgerRecord[]>;
   createForRequest(input: CreateLedgerInput): Promise<LedgerRecord[]>;
   updateStatusByRequestId(requestId: string, status: RequestStatus): Promise<number>;
+  updateAmount(recordId: string, amount: number): Promise<LedgerRecord>;
 }
 
 function asRequestType(value: string | null): RequestType {
@@ -83,6 +85,14 @@ export function createLedgerRepo(
       return records.map((r) => mapLedger(r, timeZone));
     },
 
+    async listByRequestId(requestId: string): Promise<LedgerRecord[]> {
+      const records = await searchRecords(client, appToken, tableId, {
+        conjunction: "and",
+        conditions: [{ field_name: "request_id", operator: "is", value: [requestId] }],
+      });
+      return records.map((r) => mapLedger(r, timeZone));
+    },
+
     async createForRequest(input: CreateLedgerInput): Promise<LedgerRecord[]> {
       if (input.entries.length === 0) return [];
       const payload = input.entries.map((entry) => {
@@ -122,6 +132,19 @@ export function createLedgerRepo(
         })),
       );
       return updated.length;
+    },
+
+    async updateAmount(recordId: string, amount: number): Promise<LedgerRecord> {
+      const updated = await batchUpdate(client, appToken, tableId, [
+        {
+          record_id: recordId,
+          fields: { amount },
+        },
+      ]);
+      if (updated.length === 0) {
+        throw new Error("Bitable batchUpdate returned no records for Ledger");
+      }
+      return mapLedger(updated[0], timeZone);
     },
   };
 }

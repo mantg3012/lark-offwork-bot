@@ -5,10 +5,12 @@ import { loadScriptEnv } from "./env";
 
 const DEFAULT_APPROVAL_CODE_REMOTE = "72FA0E8B-4446-4E4B-8D05-66F151CE604C";
 const DEFAULT_APPROVAL_CODE_LEAVE = "72A5FBFF-7F4C-4233-A0E5-E421E1E6276D";
+const DEFAULT_APPROVAL_CODE_LATE = "B7D5CDAA-2BA8-4885-925D-F0AE035CE922";
+const DEFAULT_APPROVAL_CODE_EARLY = "715C9766-AAFE-499A-9182-A415ECA818D9";
 
 async function main(): Promise<void> {
   const env = loadScriptEnv();
-  const codes: Array<{ kind: "remote" | "leave"; code: string }> = [
+  const codes: Array<{ kind: "remote" | "leave" | "late" | "early"; code: string }> = [
     {
       kind: "remote",
       code: process.env.APPROVAL_CODE_REMOTE?.trim() || DEFAULT_APPROVAL_CODE_REMOTE,
@@ -16,6 +18,14 @@ async function main(): Promise<void> {
     {
       kind: "leave",
       code: process.env.APPROVAL_CODE_LEAVE?.trim() || DEFAULT_APPROVAL_CODE_LEAVE,
+    },
+    {
+      kind: "late",
+      code: process.env.APPROVAL_CODE_LATE?.trim() || DEFAULT_APPROVAL_CODE_LATE,
+    },
+    {
+      kind: "early",
+      code: process.env.APPROVAL_CODE_EARLY?.trim() || DEFAULT_APPROVAL_CODE_EARLY,
     },
   ];
 

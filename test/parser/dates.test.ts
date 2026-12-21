@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   addDays,
+  getVietnameseWeekday,
   normalizeText,
   normalizeWithMap,
   resolveAbsoluteDate,
+  resolveNthWeekdayOfMonth,
   resolveRelativeDate,
   resolveWeekday,
 } from "../../src/parser/dates";
@@ -84,5 +86,37 @@ describe("resolveAbsoluteDate", () => {
     expect(resolveAbsoluteDate(2, 1, undefined, TODAY)).toBe("2027-01-02");   // cross-year
     expect(resolveAbsoluteDate(29, 2, undefined, TODAY)).toBe("2028-02-29");  // next leap year
     expect(resolveAbsoluteDate(30, 2, undefined, TODAY)).toBeNull();
+  });
+});
+
+describe("resolveNthWeekdayOfMonth", () => {
+  it("resolves Nth and last weekday for numeric months (rolling past months to next year)", () => {
+    expect(resolveNthWeekdayOfMonth(2, 1, 12, TODAY)).toBe("2026-12-07");
+    expect(resolveNthWeekdayOfMonth(3, 2, 1, TODAY)).toBe("2027-01-12");
+    expect(resolveNthWeekdayOfMonth(8, "last", 1, TODAY)).toBe("2027-01-31");
+  });
+
+  it("resolves 'this' and 'next' month including Dec -> Jan rollover", () => {
+    expect(resolveNthWeekdayOfMonth(6, "last", "this", TODAY)).toBe("2026-11-27");
+    expect(resolveNthWeekdayOfMonth(2, 1, "next", TODAY)).toBe("2026-12-07");
+    expect(resolveNthWeekdayOfMonth(2, 1, "next", "2026-12-15")).toBe("2027-01-04");
+  });
+
+  it("returns null for non-existent occurrences or invalid month", () => {
+    expect(resolveNthWeekdayOfMonth(5, 5, 11, TODAY)).toBeNull(); // Nov 2026 has 4 Thursdays
+    expect(resolveNthWeekdayOfMonth(5, 5, 12, TODAY)).toBe("2026-12-31"); // Dec 2026 has 5 Thursdays
+    expect(resolveNthWeekdayOfMonth(2, 1, 13, TODAY)).toBeNull();
+    expect(resolveNthWeekdayOfMonth(2, 1, 0, TODAY)).toBeNull();
+  });
+});
+
+describe("getVietnameseWeekday", () => {
+  it("returns 2..7 for Mon..Sat and 8 for Sunday", () => {
+    expect(getVietnameseWeekday("2026-11-26")).toBe(5); // Thu
+    expect(getVietnameseWeekday("2026-11-27")).toBe(6); // Fri
+    expect(getVietnameseWeekday("2026-11-28")).toBe(7); // Sat
+    expect(getVietnameseWeekday("2026-11-29")).toBe(8); // Sun
+    expect(getVietnameseWeekday("2026-11-30")).toBe(2); // Mon
+    expect(getVietnameseWeekday("2026-12-02")).toBe(4); // Wed
   });
 });

@@ -459,19 +459,491 @@ describe("parseMessage — valid Vietnamese requests", () => {
       },
     });
   });
+
+  it("30d. Nth weekday of month ('thứ X đầu tiên/thứ hai/cuối cùng của tháng N/này/sau')", () => {
+    expect(parseMessage("Remote vào ngày thứ 2 đầu tiên của tháng 12", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-12-07",
+        startPart: "full",
+        end: "2026-12-07",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ t6 cuối cùng tháng này", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-11-27",
+        startPart: "full",
+        end: "2026-11-27",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ sáng thứ 2 đầu tiên tháng sau", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-12-07",
+        startPart: "morning",
+        end: "2026-12-07",
+        endPart: "morning",
+      },
+    });
+
+    expect(parseMessage("nghỉ thứ 3 thứ hai của tháng 1", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2027-01-12",
+        startPart: "full",
+        end: "2027-01-12",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("wfh chủ nhật cuối tháng 1 đi thăm họ hàng", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2027-01-31",
+        startPart: "full",
+        end: "2027-01-31",
+        endPart: "full",
+        reason: "đi thăm họ hàng",
+      },
+    });
+
+    expect(parseMessage("nghỉ t4 thứ ba trong tháng tới buổi chiều", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-12-16",
+        startPart: "afternoon",
+        end: "2026-12-16",
+        endPart: "afternoon",
+      },
+    });
+  });
+  it("30e. 'ở nhà' / 'tại nhà' / 'ở nhà làm việc' as remote, while 'nghỉ ... ở nhà' stays leave", () => {
+    expect(parseMessage("mai cho em ở nhà nhé", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-11-27",
+        startPart: "full",
+        end: "2026-11-27",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("sáng mai em ở nhà", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-11-27",
+        startPart: "morning",
+        end: "2026-11-27",
+        endPart: "morning",
+      },
+    });
+
+    expect(parseMessage("chiều mai em làm ở nhà", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-11-27",
+        startPart: "afternoon",
+        end: "2026-11-27",
+        endPart: "afternoon",
+      },
+    });
+
+    expect(parseMessage("mai ở nhà làm việc nhé", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-11-27",
+        startPart: "full",
+        end: "2026-11-27",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("mai em tại nhà", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-11-27",
+        startPart: "full",
+        end: "2026-11-27",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ ốm ở nhà ngày mai", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-11-27",
+        startPart: "full",
+        end: "2026-11-27",
+        endPart: "full",
+        reason: "ốm ở nhà",
+      },
+    });
+
+    expect(parseMessage("mai nghỉ nửa ngày sáng", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-11-27",
+        startPart: "morning",
+        end: "2026-11-27",
+        endPart: "morning",
+      },
+    });
+
+    expect(parseMessage("mai nghỉ nửa buổi sáng", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-11-27",
+        startPart: "morning",
+        end: "2026-11-27",
+        endPart: "morning",
+      },
+    });
+  });
+
+  it("30f. word weekdays ('thứ hai'..'thứ bảy') and weekday + absolute date combinations", () => {
+    expect(parseMessage("remote sáng thứ tư 2/12", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-12-02",
+        startPart: "morning",
+        end: "2026-12-02",
+        endPart: "morning",
+      },
+    });
+
+    expect(parseMessage("remote sáng thứ 4 2/12", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-12-02",
+        startPart: "morning",
+        end: "2026-12-02",
+        endPart: "morning",
+      },
+    });
+
+    expect(parseMessage("remote sáng 2/12 (thứ 4)", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-12-02",
+        startPart: "morning",
+        end: "2026-12-02",
+        endPart: "morning",
+      },
+    });
+
+    expect(parseMessage("remote sáng 2/12 (thứ 4) đi khám", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-12-02",
+        startPart: "morning",
+        end: "2026-12-02",
+        endPart: "morning",
+        reason: "đi khám",
+      },
+    });
+
+    expect(parseMessage("remote thứ tư, ngày 2/12", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-12-02",
+        startPart: "full",
+        end: "2026-12-02",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("remote thứ hai 7/12", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-12-07",
+        startPart: "full",
+        end: "2026-12-07",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("remote thứ tư", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-12-02",
+        startPart: "full",
+        end: "2026-12-02",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ thứ năm tuần sau", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-12-03",
+        startPart: "full",
+        end: "2026-12-03",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ thứ sáu", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-11-27",
+        startPart: "full",
+        end: "2026-11-27",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ thứ bảy", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-11-28",
+        startPart: "full",
+        end: "2026-11-28",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ từ thứ 2 7/12 đến thứ 4 9/12", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-12-07",
+        startPart: "full",
+        end: "2026-12-09",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ từ thứ tư 2/12 đến thứ sáu 4/12", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-12-02",
+        startPart: "full",
+        end: "2026-12-04",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ từ 30/11 đến 2/12", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-11-30",
+        startPart: "full",
+        end: "2026-12-02",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ thứ tư thứ hai của tháng 1", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2027-01-13",
+        startPart: "full",
+        end: "2027-01-13",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ 2/12 lo mấy thứ sau", TODAY)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-12-02",
+        startPart: "full",
+        end: "2026-12-02",
+        endPart: "full",
+        reason: "lo mấy thứ sau",
+      },
+    });
+  });
+
+  it("30g. word day-month ('ngày D tháng M', 'mùng D tháng M', ranges, year, weekday merge)", () => {
+    const TODAY_NOV27 = "2026-11-27";
+
+    for (const msg of [
+      "ngày 1 tháng 12 tôi muốn remote",
+      "Tôi muốn remote ngày 1 tháng 12",
+      "remote 1 tháng 12",
+      "remote mùng 1 tháng 12",
+      "remote mồng 1 tháng 12",
+    ]) {
+      expect(parseMessage(msg, TODAY_NOV27)).toEqual({
+        ok: true,
+        data: {
+          type: "remote",
+          start: "2026-12-01",
+          startPart: "full",
+          end: "2026-12-01",
+          endPart: "full",
+        },
+      });
+    }
+
+    expect(parseMessage("nghỉ sáng ngày 1 tháng 12", TODAY_NOV27)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-12-01",
+        startPart: "morning",
+        end: "2026-12-01",
+        endPart: "morning",
+      },
+    });
+
+    expect(parseMessage("nghỉ từ 1 tháng 12 đến 3 tháng 12", TODAY_NOV27)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-12-01",
+        startPart: "full",
+        end: "2026-12-03",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ từ ngày 1 đến ngày 3 tháng 12", TODAY_NOV27)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-12-01",
+        startPart: "full",
+        end: "2026-12-03",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ từ chiều ngày 1 đến sáng ngày 3 tháng 12", TODAY_NOV27)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2026-12-01",
+        startPart: "afternoon",
+        end: "2026-12-03",
+        endPart: "morning",
+      },
+    });
+
+    expect(parseMessage("nghỉ ngày 15 tháng 1", TODAY_NOV27)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2027-01-15",
+        startPart: "full",
+        end: "2027-01-15",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("remote 2 tháng 12 năm 2027", TODAY_NOV27)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2027-12-02",
+        startPart: "full",
+        end: "2027-12-02",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("remote thứ 3 1 tháng 12", TODAY_NOV27)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-12-01",
+        startPart: "full",
+        end: "2026-12-01",
+        endPart: "full",
+      },
+    });
+
+    // Existing Nth-weekday and ambiguous month guards remain intact
+    expect(parseMessage("Remote vào ngày thứ 2 đầu tiên của tháng 12", TODAY_NOV27)).toEqual({
+      ok: true,
+      data: {
+        type: "remote",
+        start: "2026-12-07",
+        startPart: "full",
+        end: "2026-12-07",
+        endPart: "full",
+      },
+    });
+
+    expect(parseMessage("nghỉ thứ 3 thứ hai của tháng 1", TODAY_NOV27)).toEqual({
+      ok: true,
+      data: {
+        type: "leave",
+        start: "2027-01-12",
+        startPart: "full",
+        end: "2027-01-12",
+        endPart: "full",
+      },
+    });
+  });
 });
 
 describe("parseMessage — errors & ambiguity", () => {
-  it("31. 'nửa ngày' without sáng/chiều -> ambiguous", () => {
+  it("31. 'nửa ngày' / 'nửa buổi' with 1 type + 1 date without sáng/chiều -> half_unspecified; without date -> ambiguous", () => {
+    expect(parseMessage("mai cho em ở nhà nửa ngày nhé", TODAY)).toEqual({
+      ok: false,
+      reason: "half_unspecified",
+      partial: { type: "remote", date: "2026-11-27" },
+    });
+    expect(parseMessage("mai em nghỉ nửa ngày", TODAY)).toEqual({
+      ok: false,
+      reason: "half_unspecified",
+      partial: { type: "leave", date: "2026-11-27" },
+    });
+    expect(parseMessage("mai em nghỉ nửa buổi", TODAY)).toEqual({
+      ok: false,
+      reason: "half_unspecified",
+      partial: { type: "leave", date: "2026-11-27" },
+    });
     expect(parseMessage("Xin nghỉ nửa ngày mai", TODAY)).toEqual({
       ok: false,
-      reason: "ambiguous",
+      reason: "half_unspecified",
+      partial: { type: "leave", date: "2026-11-27" },
     });
     expect(parseMessage("Xin nghỉ mai nửa ngày", TODAY)).toEqual({
       ok: false,
-      reason: "ambiguous",
+      reason: "half_unspecified",
+      partial: { type: "leave", date: "2026-11-27" },
     });
     expect(parseMessage("Xin nghỉ nửa ngày", TODAY)).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("Xin nghỉ từ 15/12 đến 17/12 nửa ngày", TODAY)).toEqual({
       ok: false,
       reason: "ambiguous",
     });
@@ -491,6 +963,26 @@ describe("parseMessage — errors & ambiguity", () => {
       reason: "ambiguous",
     });
     expect(parseMessage("Xin nghỉ tuần sau", TODAY)).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("remote đầu tháng 12", TODAY)).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("remote thứ 2 tháng 12", TODAY)).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("nghỉ thứ 5 thứ năm của tháng 11", TODAY)).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("nghỉ ngày đầu tiên của tháng 12", TODAY)).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("wfh giữa tháng 12", TODAY)).toEqual({
       ok: false,
       reason: "ambiguous",
     });
@@ -525,6 +1017,45 @@ describe("parseMessage — errors & ambiguity", () => {
     expect(parseMessage("Nghỉ từ chiều 15/12 đến sáng 15/12", TODAY)).toEqual({
       ok: false,
       reason: "invalid_range",
+    });
+  });
+
+  it("37b. mismatched weekday + date and wrong accents on weekday words", () => {
+    expect(parseMessage("remote thứ 5 2/12", TODAY)).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("remote thứ hai 2/12", TODAY)).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("nghỉ thứ 2 tuần sau 7/12", TODAY)).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("nghỉ thứ tự ưu tiên", TODAY)).toEqual({
+      ok: false,
+      reason: "no_date",
+    });
+    expect(parseMessage("nghỉ gửi thư từ", TODAY)).toEqual({
+      ok: false,
+      reason: "no_date",
+    });
+    expect(parseMessage("remote thứ 4 1 tháng 12", "2026-11-27")).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("nghỉ 31 tháng 11", "2026-11-27")).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("nghỉ từ ngày 30 đến ngày 2 tháng 2", "2026-11-27")).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(parseMessage("remote đầu tháng 12", "2026-11-27")).toEqual({
+      ok: false,
+      reason: "ambiguous",
     });
   });
 

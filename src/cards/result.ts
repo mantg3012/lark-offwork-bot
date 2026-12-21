@@ -1,8 +1,10 @@
-import type { DayPart, RequestType } from "../domain/types";
+import type { DayPart } from "../domain/types";
+import { isTimeRequestType, type StoredRequestType } from "../repo/requests";
 import {
   type CardHeaderTemplate,
   createCard,
   formatRangeVi,
+  formatTimeMinutesVi,
   formatTypeVi,
   type LarkCard,
   markdown,
@@ -12,12 +14,14 @@ export type ResultCardStatus = "submitted" | "approved" | "rejected" | "canceled
 
 export interface ResultCardProps {
   status: ResultCardStatus;
-  type: RequestType;
+  type: StoredRequestType;
   startDate: string;
   endDate: string;
-  startPart: DayPart;
-  endPart: DayPart;
-  totalDays: number;
+  startPart?: DayPart;
+  endPart?: DayPart;
+  totalDays?: number;
+  time?: string;
+  minutes?: number;
   instanceCode?: string;
   comment?: string;
   approvalUrl?: string;
@@ -33,11 +37,22 @@ const STATUS_META: Record<ResultCardStatus, { title: string; template: CardHeade
 export function buildResultCard(props: ResultCardProps): LarkCard {
   const { title, template } = STATUS_META[props.status];
 
-  const lines = [
-    `**Loại:** ${formatTypeVi(props.type)}`,
-    `**Thời gian:** ${formatRangeVi(props.startDate, props.startPart, props.endDate, props.endPart)}`,
-    `**Số ngày tính:** ${props.totalDays} ngày`,
-  ];
+  const lines: string[] = [`**Loại:** ${formatTypeVi(props.type)}`];
+  if (isTimeRequestType(props.type)) {
+    const timeLabel = props.type === "late" ? "Giờ đến dự kiến" : "Giờ về dự kiến";
+    lines.push(`**Ngày:** ${props.startDate}`);
+    if (props.time) {
+      lines.push(`**${timeLabel}:** ${props.time}`);
+    }
+    if (props.minutes !== undefined) {
+      lines.push(`**Số phút:** ${formatTimeMinutesVi(props.type, props.minutes)}`);
+    }
+  } else {
+    lines.push(
+      `**Thời gian:** ${formatRangeVi(props.startDate, props.startPart ?? "full", props.endDate, props.endPart ?? "full")}`,
+      `**Số ngày tính:** ${props.totalDays ?? 0} ngày`,
+    );
+  }
 
   if (props.instanceCode) {
     lines.push(

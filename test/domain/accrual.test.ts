@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { accrued } from "../../src/domain/accrual";
+import { accrued, entitlement } from "../../src/domain/accrual";
 import { DEFAULT_CONFIG, type PolicyConfig } from "../../src/domain/types";
 
 describe("accrued", () => {
@@ -55,5 +55,16 @@ describe("accrued", () => {
     const cfg: PolicyConfig = { ...DEFAULT_CONFIG, monthlyAccrual: 2, annualQuota: 12 };
     expect(accrued("2025-01-01", 2026, 6, cfg)).toBe(12);
     expect(accrued("2025-01-01", 2026, 10, cfg)).toBe(12);
+  });
+});
+
+describe("entitlement", () => {
+  it("computes full-year leave entitlement from contract/pass date with cutoff rule", () => {
+    expect(entitlement("2025-12-31", 2026, DEFAULT_CONFIG)).toBe(12);
+    expect(entitlement("2026-11-01", 2026, DEFAULT_CONFIG)).toBe(2);
+    expect(entitlement("2026-11-20", 2026, DEFAULT_CONFIG)).toBe(1);
+    expect(entitlement("2026-08-01", 2026, DEFAULT_CONFIG)).toBe(5);
+    expect(entitlement("2026-12-20", 2026, DEFAULT_CONFIG)).toBe(0);
+    expect(entitlement(null, 2026, DEFAULT_CONFIG)).toBe(0);
   });
 });

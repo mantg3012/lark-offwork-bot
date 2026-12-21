@@ -59,6 +59,7 @@ const TABLE_SPECS: TableSpec[] = [
       textField("name"),
       dateField("probation_pass_date"),
       checkboxField("active"),
+      checkboxField("leave_exempt"),
     ],
   },
   {
@@ -67,12 +68,14 @@ const TABLE_SPECS: TableSpec[] = [
     fields: [
       textField("request_id"),
       textField("open_id"),
-      singleSelectField("type", ["leave", "remote"]),
+      singleSelectField("type", ["leave", "remote", "late", "early"]),
       dateField("start_date"),
       dateField("end_date"),
       singleSelectField("start_part", ["full", "morning", "afternoon"]),
       singleSelectField("end_part", ["full", "morning", "afternoon"]),
       numberField("total_days"),
+      textField("time"),
+      numberField("minutes"),
       textField("reason"),
       singleSelectField("status", ["pending", "approved", "rejected", "canceled"]),
       textField("approval_instance_code"),

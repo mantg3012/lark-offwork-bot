@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { aiParse, ANTHROPIC_API_URL, ANTHROPIC_MODEL, ANTHROPIC_VERSION } from "../src/ai/fallback";
+import {
+  aiParse,
+  aiParseDetailed,
+  ANTHROPIC_API_URL,
+  ANTHROPIC_MODEL,
+  ANTHROPIC_VERSION,
+} from "../src/ai/fallback";
 
 const FAKE = "test-anthropic";
 
@@ -143,5 +149,77 @@ describe("aiParse fallback", () => {
     const res = await aiParse("xin nghỉ", "2026-11-26", { ANTHROPIC_API_KEY: "" }, { fetchFn: fetchMock });
     expect(res).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("parses late/early AI response and computes minutes via domain", async () => {
+    const fetchLate = vi.fn<typeof fetch>(async () =>
+      anthropicJsonResponse(
+        JSON.stringify({
+          type: "late",
+          date: "2026-11-27",
+          time: "09:15",
+          reason: "kẹt xe",
+        }),
+      ),
+    );
+    const lateRes = await aiParse(
+      "sáng nay có chút việc nên tầm 9h15 em mới tới",
+      "2026-11-27",
+      { ANTHROPIC_API_KEY: FAKE },
+      { fetchFn: fetchLate },
+    );
+    expect(lateRes).toEqual({
+      kind: "late",
+      date: "2026-11-27",
+      time: "09:15",
+      minutes: 45,
+      reason: "kẹt xe",
+    });
+
+    const body = JSON.parse(fetchLate.mock.calls[0][1]?.body as string);
+    expect(body.system).toContain("08:30–17:30");
+
+    const fetchEarlyOutOfHours = vi.fn<typeof fetch>(async () =>
+      anthropicJsonResponse(
+        JSON.stringify({
+          type: "early",
+          date: "2026-11-27",
+          time: "18:00",
+        }),
+      ),
+    );
+    expect(
+      await aiParse("về 6h tối", "2026-11-27", { ANTHROPIC_API_KEY: FAKE }, { fetchFn: fetchEarlyOutOfHours }),
+    ).toBeNull();
+  });
+
+  it("aiParseDetailed reports ok, unclear, null, and HTTP/network errors without changing aiParse null return", async () => {
+    const fetchHttpErr = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ error: { message: "rate_limit" } }), { status: 429 }),
+    );
+    expect(
+      await aiParseDetailed("xin nghỉ", "2026-11-27", { ANTHROPIC_API_KEY: FAKE }, { fetchFn: fetchHttpErr }),
+    ).toEqual({ data: null, result: "error", status: 429 });
+    expect(
+      await aiParse("xin nghỉ", "2026-11-27", { ANTHROPIC_API_KEY: FAKE }, { fetchFn: fetchHttpErr }),
+    ).toBeNull();
+
+    const fetchUnclear = vi.fn<typeof fetch>(async () =>
+      anthropicJsonResponse(JSON.stringify({ unclear: true })),
+    );
+    expect(
+      await aiParseDetailed("nghỉ mấy hôm", "2026-11-27", { ANTHROPIC_API_KEY: FAKE }, { fetchFn: fetchUnclear }),
+    ).toEqual({ data: null, result: "unclear" });
+
+    expect(
+      await aiParseDetailed("xin nghỉ", "2026-11-27", { ANTHROPIC_API_KEY: "" }),
+    ).toEqual({ data: null, result: "null" });
+
+    const fetchThrow = vi.fn<typeof fetch>(async () => {
+      throw new Error("network down");
+    });
+    expect(
+      await aiParseDetailed("xin nghỉ", "2026-11-27", { ANTHROPIC_API_KEY: FAKE }, { fetchFn: fetchThrow }),
+    ).toEqual({ data: null, result: "error" });
   });
 });

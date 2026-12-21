@@ -7,10 +7,12 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "setup-base": "tsx scripts/setup-base.ts",
+    "migrate-base": "tsx scripts/migrate-base.ts",
     "spike": "tsx scripts/spike-approval.ts",
     "subscribe": "tsx scripts/subscribe-approval.ts",
     "backfill": "tsx scripts/backfill.ts",
     "seed-holidays": "tsx scripts/seed-holidays.ts",
+    "import-opening": "tsx scripts/import-opening.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit && tsc --noEmit -p scripts"
   },

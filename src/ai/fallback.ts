@@ -1,5 +1,12 @@
 import { z } from "zod";
 import { parseDate } from "../domain/date";
+import {
+  createTimeRequestFromTime,
+  LUNCH,
+  type TimeRequest,
+  WORK_END,
+  WORK_START,
+} from "../domain/timeRequest";
 import type { ParsedRequest } from "../domain/types";
 
 export const ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages";
@@ -18,7 +25,22 @@ export interface AiParseOptions {
   timeoutMs?: number;
 }
 
+export type AiParsedResult = ParsedRequest | TimeRequest;
+
+export type AiParseOutcome = "ok" | "null" | "unclear" | "error";
+
+export interface AiParseDetailedResult {
+  data: AiParsedResult | null;
+  result: AiParseOutcome;
+  status?: number;
+}
+
+export function isTimeRequest(value: AiParsedResult): value is TimeRequest {
+  return "kind" in value;
+}
+
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_RE = /^\d{2}:\d{2}$/;
 
 const UnclearSchema = z.object({
   unclear: z.literal(true),
@@ -59,6 +81,13 @@ const ParsedRequestSchema = z
     }
   });
 
+const TimeRequestSchema = z.object({
+  type: z.enum(["late", "early"]),
+  date: z.string().regex(DATE_RE),
+  time: z.string().regex(TIME_RE),
+  reason: z.string().optional(),
+});
+
 const WEEKDAY_VI = [
   "Chủ nhật",
   "Thứ 2",
@@ -78,13 +107,16 @@ function weekdayOf(dateStr: string): string {
 function buildSystemPrompt(today: string, timeZone: string): string {
   const weekday = weekdayOf(today);
   return [
-    `Bạn là bộ phân tích tin nhắn xin nghỉ phép hoặc làm việc từ xa (remote).`,
+    `Bạn là bộ phân tích tin nhắn xin nghỉ phép, làm việc từ xa (remote), đi trễ (late) hoặc về sớm (early).`,
     `Hôm nay là ${weekday}, ngày ${today} (múi giờ ${timeZone}).`,
+    `Giờ làm việc: ${WORK_START}–${WORK_END}, nghỉ trưa ${LUNCH[0]}–${LUNCH[1]}.`,
     `Chỉ trả về một JSON object duy nhất, không giải thích, không markdown.`,
-    `Schema hợp lệ:`,
+    `Schema hợp lệ cho nghỉ phép / remote:`,
     `{"type":"leave"|"remote","start":"YYYY-MM-DD","startPart":"full"|"morning"|"afternoon","end":"YYYY-MM-DD","endPart":"full"|"morning"|"afternoon","reason":"tùy chọn"}`,
     `Nếu một ngày thì start=end và startPart=endPart. Nếu nhiều ngày thì startPart chỉ nhận "full" hoặc "afternoon", endPart chỉ nhận "full" hoặc "morning".`,
-    `Nếu tin nhắn mơ hồ hoặc không chắc ngày/loại, trả về: {"unclear":true}`,
+    `Schema hợp lệ cho đi trễ / về sớm (time là giờ đến dự kiến hoặc giờ về dự kiến theo định dạng 24h HH:mm trong khoảng ${WORK_START}–${WORK_END}):`,
+    `{"type":"late"|"early","date":"YYYY-MM-DD","time":"HH:mm","reason":"tùy chọn"}`,
+    `Nếu tin nhắn mơ hồ hoặc không chắc ngày/giờ/loại, trả về: {"unclear":true}`,
   ].join("\n");
 }
 
@@ -99,18 +131,17 @@ interface AnthropicResponse {
 }
 
 /**
- * Fallback parser using Claude Haiku when rule parser cannot deterministically parse a request.
- * Sends only the message text and today's date/weekday (no user identity).
- * Never logs message content. Returns null on error, timeout, unclear, or invalid schema.
+ * Detailed variant of `aiParse` that preserves outcome category and HTTP status
+ * without logging any message text or user data.
  */
-export async function aiParse(
+export async function aiParseDetailed(
   text: string,
   today: string,
   env: AiFallbackEnv,
   options: AiParseOptions = {},
-): Promise<ParsedRequest | null> {
+): Promise<AiParseDetailedResult> {
   if (!env.ANTHROPIC_API_KEY) {
-    return null;
+    return { data: null, result: "null" };
   }
 
   const fetchFn = options.fetchFn ?? fetch;
@@ -140,40 +171,65 @@ export async function aiParse(
     });
 
     if (!res.ok) {
-      return null;
+      return { data: null, result: "error", status: res.status };
     }
 
     const body = (await res.json()) as AnthropicResponse;
     const textBlock = body.content?.find((b) => b.type === "text" && typeof b.text === "string");
     if (!textBlock?.text) {
-      return null;
+      return { data: null, result: "null" };
     }
 
     const jsonText = stripJsonFences(textBlock.text);
     const parsedJson: unknown = JSON.parse(jsonText);
 
     if (UnclearSchema.safeParse(parsedJson).success) {
-      return null;
+      return { data: null, result: "unclear" };
+    }
+
+    const timeValidated = TimeRequestSchema.safeParse(parsedJson);
+    if (timeValidated.success) {
+      const data = timeValidated.data;
+      const built = createTimeRequestFromTime(data.type, data.date, data.time, data.reason);
+      return built ? { data: built, result: "ok" } : { data: null, result: "null" };
     }
 
     const validated = ParsedRequestSchema.safeParse(parsedJson);
     if (!validated.success) {
-      return null;
+      return { data: null, result: "null" };
     }
 
     const data = validated.data;
     const trimmedReason = data.reason?.trim();
     return {
-      type: data.type,
-      start: data.start,
-      startPart: data.startPart,
-      end: data.end,
-      endPart: data.endPart,
-      ...(trimmedReason ? { reason: trimmedReason } : {}),
+      data: {
+        type: data.type,
+        start: data.start,
+        startPart: data.startPart,
+        end: data.end,
+        endPart: data.endPart,
+        ...(trimmedReason ? { reason: trimmedReason } : {}),
+      },
+      result: "ok",
     };
   } catch {
-    return null;
+    return { data: null, result: "error" };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Fallback parser using Claude Haiku when rule parser cannot deterministically parse a request.
+ * Sends only the message text and today's date/weekday (no user identity).
+ * Never logs message content. Returns null on error, timeout, unclear, or invalid schema.
+ */
+export async function aiParse(
+  text: string,
+  today: string,
+  env: AiFallbackEnv,
+  options: AiParseOptions = {},
+): Promise<AiParsedResult | null> {
+  const { data } = await aiParseDetailed(text, today, env, options);
+  return data;
 }

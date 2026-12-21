@@ -46,6 +46,8 @@ function makeEnv(kv = createMemoryKv()): Env {
     TABLE_PARSELOG: "tbl_pl",
     APPROVAL_CODE_REMOTE: "72FA0E8B-4446-4E4B-8D05-66F151CE604C",
     APPROVAL_CODE_LEAVE: "72A5FBFF-7F4C-4233-A0E5-E421E1E6276D",
+    APPROVAL_CODE_LATE: "B7D5CDAA-2BA8-4885-925D-F0AE035CE922",
+    APPROVAL_CODE_EARLY: "715C9766-AAFE-499A-9182-A415ECA818D9",
   };
 }
 
@@ -217,7 +219,7 @@ describe("handleCardAction", () => {
     expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(25);
   });
 
-  it("re-checks policy on submit and shows error card without creating instance if policy changed", async () => {
+  it("re-checks policy on submit and shows error card without creating instance if zero working days", async () => {
     const kv = createMemoryKv();
     const env = makeEnv(kv);
     const { ctx, pending } = makeCtx();
@@ -251,30 +253,14 @@ describe("handleCardAction", () => {
           },
         });
       }
-      if (url.includes("/tbl_cfg/records/search")) {
+      if (url.includes("/tbl_cfg/records/search") || url.includes("/tbl_led/records/search")) {
         return jsonResponse({ code: 0, data: { items: [], has_more: false } });
       }
       if (url.includes("/tbl_hol/records/search")) {
-        return jsonResponse({ code: 0, data: { items: [], has_more: false } });
-      }
-      if (url.includes("/tbl_led/records/search")) {
-        // User already reached 5 approved remote days in Nov 2026 since draft was created
         return jsonResponse({
           code: 0,
           data: {
-            items: [1, 2, 3, 4, 5].map((d) => ({
-              record_id: `l${d}`,
-              fields: {
-                request_id: `old_${d}`,
-                open_id: "ou_1",
-                type: "remote",
-                date: dateStrToMs(`2026-11-0${d}`),
-                amount: 1,
-                year: 2026,
-                month: 11,
-                status: "approved",
-              },
-            })),
+            items: [{ record_id: "h1", fields: { date: dateStrToMs("2026-11-27"), year: 2026 } }],
             has_more: false,
           },
         });
@@ -301,7 +287,230 @@ describe("handleCardAction", () => {
     expect(createInstanceCalls).toBe(0);
     expect(kv.store.has(submitLockKey("req_changed"))).toBe(false);
     expect(JSON.stringify(updatedCard)).toContain("Không thể tạo đơn");
-    expect(JSON.stringify(updatedCard)).toContain("Vượt hạn mức remote");
+    expect(JSON.stringify(updatedCard)).toContain("không có ngày làm việc");
+  });
+
+  it("allows submitting remote request exceeding monthly cap with warning and creates Approval + Requests + Ledger", async () => {
+    const kv = createMemoryKv();
+    const env = makeEnv(kv);
+    const { ctx, pending } = makeCtx();
+
+    await saveDraft(kv, "req_remote_over", {
+      openId: "ou_1",
+      req: {
+        type: "remote",
+        start: "2026-11-27",
+        startPart: "full",
+        end: "2026-11-27",
+        endPart: "full",
+        reason: "Ở nhà",
+      },
+      source: "rule",
+    });
+
+    let createInstanceCalls = 0;
+    let createReqCalls = 0;
+    let createLedgerCalls = 0;
+    let updatedCard: Record<string, unknown> | null = null;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+      }
+      if (url.includes("/tbl_emp/records/search")) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [{ record_id: "e1", fields: { open_id: "ou_1", name: "U", active: true } }],
+            has_more: false,
+          },
+        });
+      }
+      if (url.includes("/tbl_cfg/records/search") || url.includes("/tbl_hol/records/search")) {
+        return jsonResponse({ code: 0, data: { items: [], has_more: false } });
+      }
+      if (url.includes("/tbl_led/records/search")) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [1, 2, 3, 4, 5].map((d) => ({
+              record_id: `l${d}`,
+              fields: {
+                request_id: `old_${d}`,
+                open_id: "ou_1",
+                type: "remote",
+                date: dateStrToMs(`2026-11-0${d}`),
+                amount: 1,
+                year: 2026,
+                month: 11,
+                status: "approved",
+              },
+            })),
+            has_more: false,
+          },
+        });
+      }
+      if (url.endsWith("/approval/v4/instances")) {
+        createInstanceCalls++;
+        return jsonResponse({ code: 0, data: { instance_code: "INST-REMOTE-OVER-1" } });
+      }
+      if (url.includes("/tbl_req/records/batch_create")) {
+        createReqCalls++;
+        const body = JSON.parse(init?.body as string);
+        return jsonResponse({
+          code: 0,
+          data: { records: [{ record_id: "rec_r1", fields: body.records[0].fields }] },
+        });
+      }
+      if (url.includes("/tbl_led/records/batch_create")) {
+        createLedgerCalls++;
+        const body = JSON.parse(init?.body as string);
+        return jsonResponse({
+          code: 0,
+          data: {
+            records: body.records.map((r: { fields: Record<string, unknown> }, i: number) => ({
+              record_id: `rec_l${i}`,
+              fields: r.fields,
+            })),
+          },
+        });
+      }
+      if (url.includes("/im/v1/messages/om_rem_over") && init?.method === "PATCH") {
+        updatedCard = JSON.parse(JSON.parse(init.body as string).content);
+        return jsonResponse({ code: 0, data: {} });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const res = await handleCardAction(
+      { operatorOpenId: "ou_1", openMessageId: "om_rem_over", action: "submit", requestId: "req_remote_over" },
+      env,
+      ctx,
+      { fetchFn: fetchMock, now: NOW },
+    );
+
+    expect(res.toast?.type).toBe("info");
+    await Promise.all(pending);
+
+    expect(createInstanceCalls).toBe(1);
+    expect(createReqCalls).toBe(1);
+    expect(createLedgerCalls).toBe(1);
+    const raw = JSON.stringify(updatedCard);
+    expect(raw).toContain("INST-REMOTE-OVER-1");
+    expect(raw).toContain("Đã gửi đơn");
+    expect(raw).toContain(
+      "⚠️ Vượt giới hạn remote 5 ngày/tháng 11/2026 (đã duyệt 5, xin thêm 1). Bạn vẫn gửi đơn được, quản lý sẽ xem xét.",
+    );
+  });
+
+  it("allows submitting leave request exceeding accrued leave with warning and creates Approval + Requests + Ledger", async () => {
+    const kv = createMemoryKv();
+    const env = makeEnv(kv);
+    const { ctx, pending } = makeCtx();
+
+    await saveDraft(kv, "req_leave_over", {
+      openId: "ou_1",
+      req: {
+        type: "leave",
+        start: "2026-11-27",
+        startPart: "full",
+        end: "2026-11-27",
+        endPart: "full",
+        reason: "Việc gia đình",
+      },
+      source: "rule",
+    });
+
+    let createInstanceCalls = 0;
+    let createReqCalls = 0;
+    let createLedgerCalls = 0;
+    let updatedCard: Record<string, unknown> | null = null;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+      }
+      if (url.includes("/tbl_emp/records/search")) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            items: [
+              {
+                record_id: "e1",
+                fields: {
+                  open_id: "ou_1",
+                  name: "User 1",
+                  probation_pass_date: null,
+                  active: true,
+                },
+              },
+            ],
+            has_more: false,
+          },
+        });
+      }
+      if (
+        url.includes("/tbl_cfg/records/search") ||
+        url.includes("/tbl_hol/records/search") ||
+        url.includes("/tbl_led/records/search")
+      ) {
+        return jsonResponse({ code: 0, data: { items: [], has_more: false } });
+      }
+      if (url.endsWith("/approval/v4/instances")) {
+        createInstanceCalls++;
+        return jsonResponse({ code: 0, data: { instance_code: "INST-OVER-1" } });
+      }
+      if (url.includes("/tbl_req/records/batch_create")) {
+        createReqCalls++;
+        const body = JSON.parse(init?.body as string);
+        return jsonResponse({
+          code: 0,
+          data: { records: [{ record_id: "rec_r1", fields: body.records[0].fields }] },
+        });
+      }
+      if (url.includes("/tbl_led/records/batch_create")) {
+        createLedgerCalls++;
+        const body = JSON.parse(init?.body as string);
+        return jsonResponse({
+          code: 0,
+          data: {
+            records: body.records.map((r: { fields: Record<string, unknown> }, i: number) => ({
+              record_id: `rec_l${i}`,
+              fields: r.fields,
+            })),
+          },
+        });
+      }
+      if (url.includes("/im/v1/messages/om_over") && init?.method === "PATCH") {
+        updatedCard = JSON.parse(JSON.parse(init.body as string).content);
+        return jsonResponse({ code: 0, data: {} });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const res = await handleCardAction(
+      { operatorOpenId: "ou_1", openMessageId: "om_over", action: "submit", requestId: "req_leave_over" },
+      env,
+      ctx,
+      { fetchFn: fetchMock, now: NOW },
+    );
+
+    expect(res.toast?.type).toBe("info");
+    await Promise.all(pending);
+
+    expect(createInstanceCalls).toBe(1);
+    expect(createReqCalls).toBe(1);
+    expect(createLedgerCalls).toBe(1);
+    const raw = JSON.stringify(updatedCard);
+    expect(raw).toContain("INST-OVER-1");
+    expect(raw).toContain("Đã gửi đơn");
+    expect(raw).toContain("Phép năm 2026: 0 ngày");
+    expect(raw).toContain("Phép sau khi trừ:** -1 ngày");
+    expect(raw).toContain(
+      "⚠️ Vượt số phép 1 ngày (tính đến 27/11/2026). Bạn vẫn gửi đơn được, HR sẽ xem xét.",
+    );
   });
 
   it("releases lock, does not write to Base, and keeps buttons enabled when createInstance fails", async () => {

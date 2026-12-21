@@ -9,16 +9,38 @@ import {
   subscribe,
 } from "../src/lark/approval";
 import {
+  ANNUAL_LEAVE_ID,
   ANNUAL_LEAVE_NAME,
   buildForm,
+  buildTimeForm,
+  DEFAULT_LEAVE_REASON,
   DEFAULT_REMOTE_REASON,
+  HALF_DAY_LEAVE_ID,
+  HALF_DAY_LEAVE_NAME,
   parseApprovalForm,
+  parseTimeApprovalForm,
   VN_TIMEZONE_OFFSET,
+  WIDGET_EARLY_REASON,
+  WIDGET_EARLY_TIME,
+  WIDGET_LATE_REASON,
+  WIDGET_LATE_TIME,
   WIDGET_LEAVE_GROUP,
   WIDGET_REMOTE_DATE_INTERVAL,
   WIDGET_REMOTE_REASON,
 } from "../src/lark/approvalForm";
 import { createLarkClient, LarkApiError } from "../src/lark/client";
+
+function leaveChildren(req: ParsedRequest, totalDays: number): unknown[] {
+  const [group] = JSON.parse(buildForm(req, totalDays));
+  expect(group).toMatchObject({ id: WIDGET_LEAVE_GROUP, type: "leaveGroupV2" });
+  expect(group.value.map((w: { id: string; type: string }) => [w.id, w.type])).toEqual([
+    ["widgetLeaveGroupType", "radioV2"],
+    ["widgetLeaveGroupStartTime", "date"],
+    ["widgetLeaveGroupEndTime", "date"],
+    ["widgetLeaveGroupReason", "textarea"],
+  ]);
+  return group.value.map((w: { value: unknown }) => w.value);
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -99,21 +121,7 @@ describe("approvalForm.buildForm", () => {
       endPart: "full",
       reason: "Việc gia đình",
     };
-    expect(JSON.parse(buildForm(full, 1))).toEqual([
-      {
-        id: WIDGET_LEAVE_GROUP,
-        type: "leaveGroupV2",
-        value: {
-          start: "2026-11-24T17:00:00Z",
-          end: "2026-11-25T17:00:00Z",
-          interval: "1",
-          unit: "DAY",
-          name: ANNUAL_LEAVE_NAME,
-          reason: "Việc gia đình",
-          timezoneOffset: -420,
-        },
-      },
-    ]);
+    expect(leaveChildren(full, 1)).toEqual([ANNUAL_LEAVE_ID, "2026-11-25T00:00:00+07:00", "2026-11-25T23:59:00+07:00", "Việc gia đình"]);
 
     const morning: ParsedRequest = {
       type: "leave",
@@ -122,13 +130,7 @@ describe("approvalForm.buildForm", () => {
       end: "2026-11-25",
       endPart: "morning",
     };
-    expect(JSON.parse(buildForm(morning, 0.5))[0].value).toMatchObject({
-      start: "2026-11-24T17:00:00Z",
-      end: "2026-11-25T05:00:00Z",
-      interval: "0.5",
-      unit: "DAY",
-      name: ANNUAL_LEAVE_NAME,
-    });
+    expect(leaveChildren(morning, 0.5)).toEqual([HALF_DAY_LEAVE_ID, "2026-11-25T00:00:00+07:00", "2026-11-25T11:59:00+07:00", DEFAULT_LEAVE_REASON]);
 
     const afternoon: ParsedRequest = {
       type: "leave",
@@ -137,13 +139,7 @@ describe("approvalForm.buildForm", () => {
       end: "2026-11-25",
       endPart: "afternoon",
     };
-    expect(JSON.parse(buildForm(afternoon, 0.5))[0].value).toMatchObject({
-      start: "2026-11-25T05:00:00Z",
-      end: "2026-11-25T17:00:00Z",
-      interval: "0.5",
-      unit: "DAY",
-      name: ANNUAL_LEAVE_NAME,
-    });
+    expect(leaveChildren(afternoon, 0.5)).toEqual([HALF_DAY_LEAVE_ID, "2026-11-25T12:00:00+07:00", "2026-11-25T23:59:00+07:00", DEFAULT_LEAVE_REASON]);
   });
 
   it("builds multi-day requests across a weekend and across a year boundary using working totalDays", () => {
@@ -158,12 +154,7 @@ describe("approvalForm.buildForm", () => {
     };
     const weekendDays = expandDays(acrossWeekend, new Set());
     expect(weekendDays).toHaveLength(2);
-    const weekendWidgets = JSON.parse(buildForm(acrossWeekend, 2));
-    expect(weekendWidgets[0].value).toMatchObject({
-      start: "2026-11-26T17:00:00Z",
-      end: "2026-11-30T17:00:00Z",
-      interval: "2",
-    });
+    expect(leaveChildren(acrossWeekend, 2)).toEqual([ANNUAL_LEAVE_ID, "2026-11-27T00:00:00+07:00", "2026-11-30T23:59:00+07:00", "Du lịch"]);
 
     // Cross-year: Wed 2026-12-30 afternoon -> Mon 2027-01-04 morning, with 2027-01-01 holiday
     // Working days: 12-30 (0.5), 12-31 (1), 01-04 (0.5) => totalDays = 2
@@ -178,14 +169,7 @@ describe("approvalForm.buildForm", () => {
     const totalCross = crossDays.reduce((s, d) => s + d.amount, 0);
     expect(totalCross).toBe(2);
 
-    const crossWidgets = JSON.parse(buildForm(crossYear, totalCross));
-    expect(crossWidgets[0].value).toMatchObject({
-      start: "2026-12-30T05:00:00Z",
-      end: "2027-01-04T05:00:00Z",
-      interval: "2",
-      unit: "DAY",
-      name: ANNUAL_LEAVE_NAME,
-    });
+    expect(leaveChildren(crossYear, totalCross)).toEqual([HALF_DAY_LEAVE_ID, "2026-12-30T12:00:00+07:00", "2027-01-04T11:59:00+07:00", DEFAULT_LEAVE_REASON]);
 
     // Remote cross-year full days
     const remoteCrossYear: ParsedRequest = {
@@ -203,7 +187,7 @@ describe("approvalForm.buildForm", () => {
     });
   });
 
-  it("round-trips Remote and Annual Leave forms via parseApprovalForm and skips non-Annual leave", () => {
+  it("round-trips Remote forms, parses stored counted leave and skips other leave types", () => {
     const cases: Array<{ req: ParsedRequest; totalDays: number }> = [
       {
         req: { type: "remote", start: "2026-11-25", startPart: "full", end: "2026-11-25", endPart: "full", reason: "WFH" },
@@ -217,24 +201,27 @@ describe("approvalForm.buildForm", () => {
         req: { type: "remote", start: "2026-11-25", startPart: "afternoon", end: "2026-11-25", endPart: "afternoon", reason: "Chiều" },
         totalDays: 0.5,
       },
-      {
-        req: { type: "leave", start: "2026-11-25", startPart: "morning", end: "2026-11-25", endPart: "morning" },
-        totalDays: 0.5,
-      },
-      {
-        req: { type: "leave", start: "2026-11-25", startPart: "afternoon", end: "2026-11-25", endPart: "afternoon" },
-        totalDays: 0.5,
-      },
-      {
-        req: { type: "leave", start: "2026-12-30", startPart: "afternoon", end: "2027-01-04", endPart: "morning", reason: "Tết" },
-        totalDays: 2,
-      },
     ];
 
     for (const c of cases) {
       const form = buildForm(c.req, c.totalDays);
       expect(parseApprovalForm(c.req.type, form)).toEqual(c.req);
     }
+
+    // Shapes as returned by Lark for existing instances.
+    const stored = (name: string, start: string, end: string, interval: string) =>
+      JSON.stringify([
+        { id: WIDGET_LEAVE_GROUP, type: "leaveGroupV2", value: { start, end, interval, unit: "DAY", name, timezoneOffset: -420 } },
+      ]);
+    expect(
+      parseApprovalForm("leave", stored(HALF_DAY_LEAVE_NAME, "2026-12-08T17:00:00Z", "2026-12-09T05:00:00Z", "0.5")),
+    ).toEqual({ type: "leave", start: "2026-12-09", startPart: "morning", end: "2026-12-09", endPart: "morning" });
+    expect(
+      parseApprovalForm("leave", stored(HALF_DAY_LEAVE_NAME, "2026-12-09T05:00:00Z", "2026-12-09T17:00:00Z", "0.5")),
+    ).toEqual({ type: "leave", start: "2026-12-09", startPart: "afternoon", end: "2026-12-09", endPart: "afternoon" });
+    expect(
+      parseApprovalForm("leave", stored(ANNUAL_LEAVE_NAME, "2026-12-24T17:00:00Z", "2026-12-25T17:00:00Z", "1")),
+    ).toEqual({ type: "leave", start: "2026-12-25", startPart: "full", end: "2026-12-25", endPart: "full" });
 
     const sickForm = JSON.stringify([
       {
@@ -311,6 +298,59 @@ describe("approvalForm.buildForm", () => {
       },
     ]);
     expect(parseApprovalForm("remote", invalidOrderForm)).toBeNull();
+  });
+
+  it("builds and parses Late and Early Approval forms with exact UTC ISO timestamps", () => {
+    const lateReq = {
+      kind: "late" as const,
+      date: "2026-11-26",
+      time: "09:45",
+      minutes: 75,
+      reason: "Kẹt xe",
+    };
+    const lateForm = buildTimeForm(lateReq);
+    expect(JSON.parse(lateForm)).toEqual([
+      {
+        id: WIDGET_LATE_TIME,
+        type: "date",
+        value: "2026-11-26T02:45:00Z",
+      },
+      {
+        id: WIDGET_LATE_REASON,
+        type: "textarea",
+        value: "Kẹt xe",
+      },
+    ]);
+    expect(parseTimeApprovalForm("late", lateForm)).toEqual(lateReq);
+
+    const earlyReq = {
+      kind: "early" as const,
+      date: "2026-11-27",
+      time: "16:00",
+      minutes: 90,
+      reason: "Đón con",
+    };
+    const earlyForm = buildTimeForm(earlyReq);
+    expect(JSON.parse(earlyForm)).toEqual([
+      {
+        id: WIDGET_EARLY_TIME,
+        type: "date",
+        value: "2026-11-27T09:00:00Z",
+      },
+      {
+        id: WIDGET_EARLY_REASON,
+        type: "textarea",
+        value: "Đón con",
+      },
+    ]);
+    expect(parseTimeApprovalForm("early", earlyForm)).toEqual(earlyReq);
+
+    // Out of working hours returns null
+    const outOfHoursForm = JSON.stringify([
+      { id: WIDGET_LATE_TIME, type: "date", value: "2026-11-26T00:30:00Z" }, // 07:30 VN
+      { id: WIDGET_LATE_REASON, type: "textarea", value: "Sớm" },
+    ]);
+    expect(parseTimeApprovalForm("late", outOfHoursForm)).toBeNull();
   });
 });
 

@@ -3,3 +3,4 @@ node_modules/
 .dev.vars
 backfill-kv.json
 backfill-report.csv
+opening-balance.csv

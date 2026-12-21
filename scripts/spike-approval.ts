@@ -1,4 +1,5 @@
 import { getTenantAccessToken } from "../src/lark/auth";
+import { buildForm } from "../src/lark/approvalForm";
 import { createLarkClient, LarkApiError } from "../src/lark/client";
 import { loadScriptEnv } from "./env";
 
@@ -214,21 +215,17 @@ function buildCreateForm(kind: ApprovalKind, dateStr: string): string {
     ]);
   }
 
-  return JSON.stringify([
+  return buildForm(
     {
-      id: "widgetLeaveGroupV2",
-      type: "leaveGroupV2",
-      value: {
-        start,
-        end,
-        interval: 1,
-        unit: "DAY",
-        name: "Annual leave",
-        reason: "[TEST bot] xin hủy",
-        timezoneOffset: -420,
-      },
+      type: "leave",
+      start: dateStr,
+      startPart: "full",
+      end: dateStr,
+      endPart: "full",
+      reason: "[TEST bot] xin hủy",
     },
-  ]);
+    1,
+  );
 }
 
 async function inspectApprovals(client: ReturnType<typeof createLarkClient>): Promise<void> {

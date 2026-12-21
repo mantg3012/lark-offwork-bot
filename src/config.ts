@@ -18,4 +18,6 @@ export interface Env {
   TABLE_PARSELOG: string;
   APPROVAL_CODE_REMOTE: string;
   APPROVAL_CODE_LEAVE: string;
+  APPROVAL_CODE_LATE: string;
+  APPROVAL_CODE_EARLY: string;
 }

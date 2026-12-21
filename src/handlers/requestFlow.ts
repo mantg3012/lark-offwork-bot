@@ -11,7 +11,8 @@ import { leaveBalance, remoteUsage } from "../domain/balance";
 import { formatUTCDate, parseDate, roundAmount } from "../domain/date";
 import { expandDays } from "../domain/days";
 import { checkLeave, checkRemote } from "../domain/policy";
-import type { DayEntry, ParsedRequest } from "../domain/types";
+import type { TimeKind } from "../domain/timeRequest";
+import type { DayEntry, ParsedRequest, PolicyConfig } from "../domain/types";
 import type { LarkClient } from "../lark/client";
 import { createConfigRepo } from "../repo/config";
 import type { Employee } from "../repo/employees";
@@ -23,10 +24,32 @@ export const DRAFT_TTL_SEC = 86400; // 24h
 export const SUBMIT_LOCK_TTL_SEC = 86400; // 24h
 export const CANCEL_LOCK_TTL_SEC = 300; // 5m
 
-export interface DraftRecord {
+export interface LeaveDraftRecord {
+  draftKind?: "leave_remote";
   openId: string;
   req: ParsedRequest;
   source: RequestSource;
+}
+
+export interface TimeDraftPayload {
+  kind: TimeKind;
+  date: string;
+  time?: string;
+  minutes?: number;
+  reason?: string;
+}
+
+export interface TimeDraftRecord {
+  draftKind: "time";
+  openId: string;
+  timeReq: TimeDraftPayload;
+  source: RequestSource;
+}
+
+export type DraftRecord = LeaveDraftRecord | TimeDraftRecord;
+
+export function isTimeDraft(draft: DraftRecord): draft is TimeDraftRecord {
+  return draft.draftKind === "time";
 }
 
 export function draftKey(requestId: string): string {
@@ -53,14 +76,26 @@ export async function loadDraft(kv: KVNamespace, requestId: string): Promise<Dra
   const raw = await kv.get(draftKey(requestId));
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as Partial<DraftRecord>;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const validSource =
+      parsed.source === "rule" || parsed.source === "ai" || parsed.source === "form";
+    if (typeof parsed.openId !== "string" || !validSource) {
+      return null;
+    }
     if (
-      typeof parsed?.openId === "string" &&
-      parsed.req &&
-      typeof parsed.req === "object" &&
-      (parsed.source === "rule" || parsed.source === "ai" || parsed.source === "form")
+      parsed.draftKind === "time" &&
+      parsed.timeReq &&
+      typeof parsed.timeReq === "object"
     ) {
-      return parsed as DraftRecord;
+      const tr = parsed.timeReq as Record<string, unknown>;
+      if ((tr.kind === "late" || tr.kind === "early") && typeof tr.date === "string") {
+        return parsed as unknown as TimeDraftRecord;
+      }
+      return null;
+    }
+    if (parsed.req && typeof parsed.req === "object") {
+      return parsed as unknown as LeaveDraftRecord;
     }
     return null;
   } catch {
@@ -72,6 +107,30 @@ export async function deleteDraft(kv: KVNamespace, requestId: string): Promise<v
   if (typeof kv.delete === "function") {
     await kv.delete(draftKey(requestId));
   }
+}
+
+export const MAX_LEDGER_YEARS = 4;
+
+/**
+ * Compute years to fetch from Ledger so carryover can be evaluated from `carryoverBaseYear`
+ * up to the maximum target year.
+ * shortcut: capped at MAX_LEDGER_YEARS (4) parallel requests to stay within Worker subrequest
+ * budget; advance `CARRYOVER_BASE_YEAR` in Base Config once history exceeds 4 years.
+ */
+export function ledgerYearsToFetch(
+  targetYears: readonly number[],
+  carryoverBaseYear: number,
+): number[] {
+  if (targetYears.length === 0) return [];
+  const minTarget = Math.min(...targetYears);
+  const maxTarget = Math.max(...targetYears);
+  const startYear = Math.min(minTarget, carryoverBaseYear);
+  const cappedStart = Math.max(startYear, maxTarget - MAX_LEDGER_YEARS + 1);
+  const years: number[] = [];
+  for (let y = cappedStart; y <= maxTarget; y++) {
+    years.push(y);
+  }
+  return years;
 }
 
 export function yearsInRange(start: string, end: string): number[] {
@@ -106,30 +165,83 @@ export type EvaluatedRequest =
       card: LarkCard;
     };
 
-export async function evaluateRequest(
+export interface EvaluationData {
+  cfg: PolicyConfig;
+  holidays: ReadonlySet<string>;
+  existing: readonly LedgerRecord[];
+}
+
+export interface PrefetchedEvaluationData {
+  cfg: PolicyConfig;
+  holidays: ReadonlySet<string>;
+  holidayYears: readonly number[];
+  existing: readonly LedgerRecord[];
+  ledgerYears: readonly number[];
+}
+
+export async function loadEvaluationData(
   client: LarkClient,
   env: Env,
+  employee: Employee,
+  req: ParsedRequest,
+  timeZone: string,
+  prefetched?: PrefetchedEvaluationData,
+): Promise<EvaluationData> {
+  const neededHolidayYears = yearsInRange(req.start, req.end);
+
+  const configRepo = createConfigRepo(client, env.BASE_APP_TOKEN, env.TABLE_CONFIG, env.KV);
+  const holidaysRepo = createHolidaysRepo(
+    client,
+    env.BASE_APP_TOKEN,
+    env.TABLE_HOLIDAYS,
+    timeZone,
+    env.KV,
+  );
+  const ledgerRepo = createLedgerRepo(client, env.BASE_APP_TOKEN, env.TABLE_LEDGER, timeZone);
+
+  const cfg = prefetched ? prefetched.cfg : await configRepo.getPolicyConfig();
+  const neededLedgerYears =
+    req.type === "leave" && !employee.leaveExempt
+      ? ledgerYearsToFetch(neededHolidayYears, cfg.carryoverBaseYear)
+      : neededHolidayYears;
+
+  const prefetchedHolidaySet = new Set(prefetched?.holidayYears ?? []);
+  const prefetchedLedgerSet = new Set(prefetched?.ledgerYears ?? []);
+  const missingHolidayYears = neededHolidayYears.filter((y) => !prefetchedHolidaySet.has(y));
+  const missingLedgerYears = neededLedgerYears.filter((y) => !prefetchedLedgerSet.has(y));
+
+  if (prefetched && missingHolidayYears.length === 0 && missingLedgerYears.length === 0) {
+    return {
+      cfg,
+      holidays: prefetched.holidays,
+      existing: prefetched.existing,
+    };
+  }
+
+  const [extraHolidays, ...extraLedgerByYear] = await Promise.all([
+    missingHolidayYears.length > 0 && env.BASE_APP_TOKEN && env.TABLE_HOLIDAYS
+      ? holidaysRepo.listYears(missingHolidayYears)
+      : Promise.resolve(new Set<string>()),
+    ...missingLedgerYears.map((y) => ledgerRepo.listByOpenIdYear(employee.openId, y)),
+  ]);
+
+  const holidays = new Set<string>(prefetched?.holidays ?? []);
+  for (const d of extraHolidays) {
+    holidays.add(d);
+  }
+  const existing: LedgerRecord[] = [...(prefetched?.existing ?? []), ...extraLedgerByYear.flat()];
+
+  return { cfg, holidays, existing };
+}
+
+export function evaluateRequestWithData(
   employee: Employee,
   requestId: string,
   req: ParsedRequest,
   today: string,
-  timeZone: string,
-): Promise<EvaluatedRequest> {
-  const years = yearsInRange(req.start, req.end);
-
-  const configRepo = createConfigRepo(client, env.BASE_APP_TOKEN, env.TABLE_CONFIG, env.KV);
-  const holidaysRepo = createHolidaysRepo(client, env.BASE_APP_TOKEN, env.TABLE_HOLIDAYS, timeZone);
-  const ledgerRepo = createLedgerRepo(client, env.BASE_APP_TOKEN, env.TABLE_LEDGER, timeZone);
-
-  const [cfg, holidays, ...ledgerByYear] = await Promise.all([
-    configRepo.getPolicyConfig(),
-    env.BASE_APP_TOKEN && env.TABLE_HOLIDAYS
-      ? holidaysRepo.listYears(years)
-      : Promise.resolve(new Set<string>()),
-    ...years.map((y) => ledgerRepo.listByOpenIdYear(employee.openId, y)),
-  ]);
-
-  const existing: LedgerRecord[] = ledgerByYear.flat();
+  data: EvaluationData,
+): EvaluatedRequest {
+  const { cfg, holidays, existing } = data;
   const days = expandDays(req, holidays);
   const totalDays = roundAmount(days.reduce((sum, d) => sum + d.amount, 0));
 
@@ -145,21 +257,18 @@ export async function evaluateRequest(
   }
 
   if (req.type === "leave") {
-    const check = checkLeave(employee.probationPassDate, existing, days, cfg);
-    if (!check.ok) {
-      const violation: PolicyViolation = {
-        kind: "leave",
-        date: check.date,
-        shortBy: check.shortBy,
-      };
+    if (employee.leaveExempt) {
+      const summary: ConfirmPolicySummary = { kind: "leave_exempt" };
       return {
-        ok: false,
+        ok: true,
         days,
         totalDays,
-        violation,
-        card: buildPolicyErrorCard({ requestId, req, totalDays, violation }),
+        summary,
+        card: buildConfirmCard({ requestId, req, totalDays, summary }),
       };
     }
+
+    const check = checkLeave(employee.probationPassDate, existing, days, cfg);
 
     const startYear = parseDate(req.start).year;
     const todayYear = parseDate(today).year;
@@ -173,11 +282,15 @@ export async function evaluateRequest(
     );
     const summary: ConfirmPolicySummary = {
       kind: "leave",
+      year: refYear,
+      quota: balance.quota,
+      used: balance.used,
+      pending: balance.pending,
+      carryRemaining: balance.carryRemaining,
+      carryExpires: balance.carryExpires,
       remainingBefore: balance.remaining,
       remainingAfter: roundAmount(balance.remaining - daysInRefYear),
-      pending: balance.pending,
-      accrued: balance.accrued,
-      annualQuota: balance.annualQuota,
+      ...(check.ok ? {} : { warning: { date: check.date, shortBy: check.shortBy } }),
     };
 
     return {
@@ -191,24 +304,6 @@ export async function evaluateRequest(
 
   // Remote
   const check = checkRemote(existing, days, cfg);
-  if (!check.ok) {
-    const violation: PolicyViolation = {
-      kind: "remote",
-      year: check.year,
-      month: check.month,
-      approved: check.approved,
-      requested: check.requested,
-      cap: check.cap,
-    };
-    return {
-      ok: false,
-      days,
-      totalDays,
-      violation,
-      card: buildPolicyErrorCard({ requestId, req, totalDays, violation }),
-    };
-  }
-
   const firstDay = parseDate(days[0].date);
   const usage = remoteUsage(existing, firstDay.year, firstDay.month);
   const summary: ConfirmPolicySummary = {
@@ -218,6 +313,17 @@ export async function evaluateRequest(
     approved: usage.approved,
     pending: usage.pending,
     cap: cfg.remoteMonthlyCap,
+    ...(check.ok
+      ? {}
+      : {
+          warning: {
+            year: check.year,
+            month: check.month,
+            approved: check.approved,
+            requested: check.requested,
+            cap: check.cap,
+          },
+        }),
   };
 
   return {
@@ -227,4 +333,18 @@ export async function evaluateRequest(
     summary,
     card: buildConfirmCard({ requestId, req, totalDays, summary }),
   };
+}
+
+export async function evaluateRequest(
+  client: LarkClient,
+  env: Env,
+  employee: Employee,
+  requestId: string,
+  req: ParsedRequest,
+  today: string,
+  timeZone: string,
+  prefetched?: PrefetchedEvaluationData,
+): Promise<EvaluatedRequest> {
+  const data = await loadEvaluationData(client, env, employee, req, timeZone, prefetched);
+  return evaluateRequestWithData(employee, requestId, req, today, data);
 }

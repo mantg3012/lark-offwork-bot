@@ -1,11 +1,15 @@
 import { writeFileSync } from "node:fs";
 import { parseDate, roundAmount } from "../src/domain/date";
 import { expandDays } from "../src/domain/days";
+import type { TimeKind, TimeRequest } from "../src/domain/timeRequest";
 import type { DayEntry, ParsedRequest, RequestStatus, RequestType } from "../src/domain/types";
 import { getInstance, listInstanceCodes } from "../src/lark/approval";
 import {
-  ANNUAL_LEAVE_NAME,
+  COUNTED_LEAVE_NAMES,
   parseApprovalForm,
+  parseTimeApprovalForm,
+  WIDGET_EARLY_TIME,
+  WIDGET_LATE_TIME,
   WIDGET_LEAVE_GROUP,
   WIDGET_REMOTE_DATE_INTERVAL,
 } from "../src/lark/approvalForm";
@@ -15,7 +19,11 @@ import { createEmployeesRepo } from "../src/repo/employees";
 import { dateStrToMs, DEFAULT_TIMEZONE, todayInTimezone } from "../src/repo/fields";
 import { createHolidaysRepo } from "../src/repo/holidays";
 import { createLedgerRepo } from "../src/repo/ledger";
-import { createRequestsRepo } from "../src/repo/requests";
+import {
+  createRequestsRepo,
+  isTimeRequestType,
+  type StoredRequestType,
+} from "../src/repo/requests";
 import { loadScriptEnv, loadWranglerVars, requireConfigVar } from "./env";
 
 const DEFAULT_FROM_DATE = "2026-01-01";
@@ -27,7 +35,8 @@ interface CliOptions {
   write: boolean;
 }
 
-interface ParsedInstance {
+interface ParsedDayInstance {
+  kind: "day";
   instanceCode: string;
   openId: string;
   type: RequestType;
@@ -35,10 +44,21 @@ interface ParsedInstance {
   parsed: ParsedRequest;
 }
 
-interface ValidatedInstance extends ParsedInstance {
+interface ParsedTimeInstance {
+  kind: "time";
+  instanceCode: string;
+  openId: string;
+  type: TimeKind;
+  status: Extract<RequestStatus, "approved" | "pending">;
+  parsed: TimeRequest;
+}
+
+interface ValidatedDayInstance extends ParsedDayInstance {
   days: DayEntry[];
   totalDays: number;
 }
+
+type ValidatedInstance = ValidatedDayInstance | ParsedTimeInstance;
 
 interface UserSummary {
   openId: string;
@@ -46,6 +66,10 @@ interface UserSummary {
   leaveApprovedYear: number;
   leavePendingYear: number;
   remoteApprovedMonth: number;
+  lateApprovedYear: number;
+  latePendingYear: number;
+  earlyApprovedYear: number;
+  earlyPendingYear: number;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -97,14 +121,14 @@ function detectOtherLeaveType(formJson: string): string | null {
       continue;
     }
     const name = (widget.value as { name?: unknown }).name;
-    if (typeof name === "string" && name.trim() !== "" && name !== ANNUAL_LEAVE_NAME) {
+    if (typeof name === "string" && name.trim() !== "" && !COUNTED_LEAVE_NAMES.includes(name)) {
       return name.trim();
     }
   }
   return null;
 }
 
-function diagnoseFormError(type: RequestType, formJson: string): string {
+function diagnoseFormError(type: StoredRequestType, formJson: string): string {
   let raw: unknown;
   try {
     raw = JSON.parse(formJson);
@@ -117,6 +141,18 @@ function diagnoseFormError(type: RequestType, formJson: string): string {
     (item): item is { id?: unknown; type?: unknown; value?: unknown } =>
       typeof item === "object" && item !== null && !Array.isArray(item),
   );
+
+  if (isTimeRequestType(type)) {
+    const expectedId = type === "late" ? WIDGET_LATE_TIME : WIDGET_EARLY_TIME;
+    const dateWidget = widgets.find((w) => w.id === expectedId || w.type === "date");
+    if (!dateWidget || typeof dateWidget.value !== "string") {
+      return "missing_time_widget";
+    }
+    if (!Number.isFinite(Date.parse(dateWidget.value))) {
+      return "invalid_time_value";
+    }
+    return "time_out_of_work_hours";
+  }
 
   const target =
     type === "remote"
@@ -173,7 +209,8 @@ function csvEscape(value: string | number): string {
 }
 
 function writeReportCsv(path: string, rows: readonly UserSummary[]): void {
-  const header = "open_id,name,leave_approved_year,leave_pending_year,remote_approved_month";
+  const header =
+    "open_id,name,leave_approved_year,leave_pending_year,remote_approved_month,late_approved_year,late_pending_year,early_approved_year,early_pending_year";
   const lines = rows.map((row) =>
     [
       csvEscape(row.openId),
@@ -181,6 +218,10 @@ function writeReportCsv(path: string, rows: readonly UserSummary[]): void {
       csvEscape(row.leaveApprovedYear),
       csvEscape(row.leavePendingYear),
       csvEscape(row.remoteApprovedMonth),
+      csvEscape(row.lateApprovedYear),
+      csvEscape(row.latePendingYear),
+      csvEscape(row.earlyApprovedYear),
+      csvEscape(row.earlyPendingYear),
     ].join(","),
   );
   writeFileSync(path, `${[header, ...lines].join("\n")}\n`, "utf8");
@@ -197,6 +238,8 @@ async function main(): Promise<void> {
 
   const approvalCodeRemote = requireConfigVar("APPROVAL_CODE_REMOTE", wranglerVars);
   const approvalCodeLeave = requireConfigVar("APPROVAL_CODE_LEAVE", wranglerVars);
+  const approvalCodeLate = requireConfigVar("APPROVAL_CODE_LATE", wranglerVars);
+  const approvalCodeEarly = requireConfigVar("APPROVAL_CODE_EARLY", wranglerVars);
   const baseAppToken = requireConfigVar("BASE_APP_TOKEN", wranglerVars);
   const tableEmployees = requireConfigVar("TABLE_EMPLOYEES", wranglerVars);
   const tableRequests = requireConfigVar("TABLE_REQUESTS", wranglerVars);
@@ -211,14 +254,17 @@ async function main(): Promise<void> {
   const token = await getTenantAccessToken(env.domain, env.appId, env.appSecret);
   const client = createLarkClient(env.domain, token);
 
-  const approvalSources: Array<{ type: RequestType; code: string }> = [
+  const approvalSources: Array<{ type: StoredRequestType; code: string }> = [
     { type: "remote", code: approvalCodeRemote },
     { type: "leave", code: approvalCodeLeave },
+    { type: "late", code: approvalCodeLate },
+    { type: "early", code: approvalCodeEarly },
   ];
 
   let totalScanned = 0;
   const skippedReasons = new Map<string, number>();
-  const parsedItems: ParsedInstance[] = [];
+  const parsedDayItems: ParsedDayInstance[] = [];
+  const parsedTimeItems: ParsedTimeInstance[] = [];
 
   for (const source of approvalSources) {
     const instanceCodes = await listInstanceCodes(client, source.code, startMs, endMs);
@@ -257,6 +303,25 @@ async function main(): Promise<void> {
         continue;
       }
 
+      if (isTimeRequestType(source.type)) {
+        const parsedTime = parseTimeApprovalForm(source.type, instance.form, timeZone);
+        if (!parsedTime) {
+          const techReason = diagnoseFormError(source.type, instance.form);
+          incrementCounter(skippedReasons, "parse_error");
+          console.warn(`[parse-error] ${instanceCode}: ${techReason}`);
+          continue;
+        }
+        parsedTimeItems.push({
+          kind: "time",
+          instanceCode,
+          openId: instance.open_id,
+          type: source.type,
+          status: mappedStatus,
+          parsed: parsedTime,
+        });
+        continue;
+      }
+
       const parsed = parseApprovalForm(source.type, instance.form, timeZone);
       if (!parsed) {
         if (source.type === "leave") {
@@ -272,7 +337,8 @@ async function main(): Promise<void> {
         continue;
       }
 
-      parsedItems.push({
+      parsedDayItems.push({
+        kind: "day",
         instanceCode,
         openId: instance.open_id,
         type: source.type,
@@ -283,17 +349,17 @@ async function main(): Promise<void> {
   }
 
   const allYears = new Set<number>();
-  for (const item of parsedItems) {
+  for (const item of parsedDayItems) {
     for (const y of yearsInRange(item.parsed.start, item.parsed.end)) {
       allYears.add(y);
     }
   }
 
   const holidaysRepo = createHolidaysRepo(client, baseAppToken, tableHolidays, timeZone);
-  const holidays = await holidaysRepo.listYears([...allYears]);
+  const holidays = allYears.size > 0 ? await holidaysRepo.listYears([...allYears]) : new Set<string>();
 
   const validItems: ValidatedInstance[] = [];
-  for (const item of parsedItems) {
+  for (const item of parsedDayItems) {
     try {
       const days = expandDays(item.parsed, holidays);
       const totalDays = roundAmount(days.reduce((sum, d) => sum + d.amount, 0));
@@ -303,6 +369,9 @@ async function main(): Promise<void> {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[expand-error] ${item.instanceCode}: ${msg}`);
     }
+  }
+  for (const item of parsedTimeItems) {
+    validItems.push(item);
   }
 
   const uniqueOpenIds = [...new Set(validItems.map((item) => item.openId))];
@@ -323,11 +392,40 @@ async function main(): Promise<void> {
       leaveApprovedYear: 0,
       leavePendingYear: 0,
       remoteApprovedMonth: 0,
+      lateApprovedYear: 0,
+      latePendingYear: 0,
+      earlyApprovedYear: 0,
+      earlyPendingYear: 0,
     });
   }
 
+  let keptLeave = 0;
+  let keptRemote = 0;
+  let keptLate = 0;
+  let keptEarly = 0;
+
   for (const item of validItems) {
     const summary = summaryByUser.get(item.openId)!;
+    if (item.kind === "time") {
+      if (item.type === "late") {
+        keptLate++;
+        if (item.parsed.date.startsWith(currentYear)) {
+          if (item.status === "approved") summary.lateApprovedYear++;
+          else summary.latePendingYear++;
+        }
+      } else {
+        keptEarly++;
+        if (item.parsed.date.startsWith(currentYear)) {
+          if (item.status === "approved") summary.earlyApprovedYear++;
+          else summary.earlyPendingYear++;
+        }
+      }
+      continue;
+    }
+
+    if (item.type === "leave") keptLeave++;
+    else keptRemote++;
+
     for (const entry of item.days) {
       if (item.type === "leave" && entry.date.startsWith(currentYear)) {
         if (item.status === "approved") {
@@ -358,6 +456,10 @@ async function main(): Promise<void> {
         leave_approved_year: r.leaveApprovedYear,
         leave_pending_year: r.leavePendingYear,
         remote_approved_month: r.remoteApprovedMonth,
+        late_approved_year: r.lateApprovedYear,
+        late_pending_year: r.latePendingYear,
+        early_approved_year: r.earlyApprovedYear,
+        early_pending_year: r.earlyPendingYear,
       })),
     );
   }
@@ -365,7 +467,9 @@ async function main(): Promise<void> {
   const totalSkipped = [...skippedReasons.values()].reduce((sum, n) => sum + n, 0);
   console.log("\nTotals:");
   console.log(`- Scanned: ${totalScanned}`);
-  console.log(`- Kept (APPROVED/PENDING): ${validItems.length}`);
+  console.log(
+    `- Kept (APPROVED/PENDING): ${validItems.length} (leave: ${keptLeave}, remote: ${keptRemote}, late: ${keptLate}, early: ${keptEarly})`,
+  );
   console.log(`- Skipped: ${totalSkipped}`);
   for (const [reason, count] of [...skippedReasons.entries()].sort((a, b) =>
     a[0].localeCompare(b[0]),
@@ -397,6 +501,25 @@ async function main(): Promise<void> {
     }
 
     const requestId = crypto.randomUUID();
+    if (item.kind === "time") {
+      await requestsRepo.create({
+        requestId,
+        openId: item.openId,
+        type: item.parsed.kind,
+        startDate: item.parsed.date,
+        endDate: item.parsed.date,
+        totalDays: 0,
+        time: item.parsed.time,
+        minutes: item.parsed.minutes,
+        reason: item.parsed.reason ?? "",
+        status: item.status,
+        approvalInstanceCode: item.instanceCode,
+        source: "form",
+      });
+      createdRequests++;
+      continue;
+    }
+
     await requestsRepo.create({
       requestId,
       openId: item.openId,

@@ -14,11 +14,18 @@ import {
 export type ConfirmPolicySummary =
   | {
       kind: "leave";
+      year: number;
+      quota: number;
+      used: number;
+      pending: number;
+      carryRemaining: number;
+      carryExpires: string;
       remainingBefore: number;
       remainingAfter: number;
-      pending: number;
-      accrued: number;
-      annualQuota: number;
+      warning?: { date: string; shortBy: number };
+    }
+  | {
+      kind: "leave_exempt";
     }
   | {
       kind: "remote";
@@ -27,6 +34,13 @@ export type ConfirmPolicySummary =
       approved: number;
       pending: number;
       cap: number;
+      warning?: {
+        year: number;
+        month: number;
+        approved: number;
+        requested: number;
+        cap: number;
+      };
     };
 
 export type ConfirmCardState = "active" | "submitting" | "submitted" | "canceled" | "error";
@@ -61,6 +75,12 @@ function headerForState(
   }
 }
 
+function formatDateDdMmYyyy(isoDate: string): string {
+  const parts = isoDate.split("-");
+  if (parts.length !== 3) return isoDate;
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
 export function buildConfirmCard(props: ConfirmCardProps): LarkCard {
   const state = props.state ?? "active";
   const { title, template } = headerForState(props.req, state);
@@ -80,13 +100,33 @@ export function buildConfirmCard(props: ConfirmCardProps): LarkCard {
 
   if (props.summary) {
     if (props.summary.kind === "leave") {
+      lines.push(`**Phép năm ${props.summary.year}: ${props.summary.quota} ngày**`);
+      if (props.summary.carryRemaining > 0) {
+        lines.push(
+          `Phép chuyển từ ${props.summary.year - 1}: còn ${props.summary.carryRemaining} ngày (hết hạn ${formatDateDdMmYyyy(props.summary.carryExpires)})`,
+        );
+      }
       lines.push(
-        `**Phép sau khi trừ:** ${props.summary.remainingAfter} ngày (hiện còn ${props.summary.remainingBefore}, đã tích ${props.summary.accrued}/${props.summary.annualQuota}, đang chờ ${props.summary.pending})`,
+        `**Phép sau khi trừ:** ${props.summary.remainingAfter} ngày (Còn lại: ${props.summary.remainingBefore}, Đã dùng: ${props.summary.used}, Đang chờ: ${props.summary.pending})`,
       );
+      if (props.summary.warning) {
+        lines.push(
+          `<font color='orange'>⚠️ Vượt số phép ${props.summary.warning.shortBy} ngày (tính đến ${formatDateDdMmYyyy(props.summary.warning.date)}). Bạn vẫn gửi đơn được, HR sẽ xem xét.</font>`,
+        );
+      }
+    } else if (props.summary.kind === "leave_exempt") {
+      lines.push("**Phép năm:** Không tính phép năm");
     } else {
       lines.push(
         `**Remote tháng ${props.summary.month}/${props.summary.year}:** đã duyệt ${props.summary.approved}/${props.summary.cap} ngày, đang chờ ${props.summary.pending} ngày`,
       );
+      if (props.summary.warning) {
+        const w = props.summary.warning;
+        const mmYyyy = `${String(w.month).padStart(2, "0")}/${w.year}`;
+        lines.push(
+          `<font color='orange'>⚠️ Vượt giới hạn remote ${w.cap} ngày/tháng ${mmYyyy} (đã duyệt ${w.approved}, xin thêm ${w.requested}). Bạn vẫn gửi đơn được, quản lý sẽ xem xét.</font>`,
+        );
+      }
     }
   }
 

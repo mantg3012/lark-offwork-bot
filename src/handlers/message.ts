@@ -1,30 +1,79 @@
-import { aiParse } from "../ai/fallback";
-import { buildBalanceCard, buildFormCard, buildRequestsCard } from "../cards";
+/**
+ * Fetch subrequest budget per message flow (Cloudflare Free limit = 50; target <= ~20):
+ * - /help, /nghi, /remote, /tre, /vesom: 0-1 (token) + 0-1 (emp) + 1 (send) = 1-3 fetch (0-1 Base)
+ * - /phep:                               0-1 (token) + 0-1 (emp) + 0-1 (cfg) + 1-4 (ledger) + 1 (send) = 2-8 fetch
+ * - /don:                                0-1 (token) + 0-1 (emp) + 1 (requests) + 1 (send) = 2-4 fetch
+ * - free-text time rule ok/form:         0-1 (token) + 0-1 (emp) + 1 (send) = 1-3 fetch (0-1 Base)
+ * - free-text rule ok:                   0-1 (token) + 0-1 (emp) + 0-1 (cfg) + 0-1 (holidays)
+ *                                        + 1-2 (ledger, +0-2 if carryoverBaseYear < default) + 1 (send) = 2-7 fetch (1-5 Base)
+ * - free-text half_unspecified:          0-1 (token) + 0-1 (emp) + 1 (send) = 1-3 fetch (0-1 Base)
+ * - free-text AI ok:                     0-1 (token) + 0-1 (emp) + 0-1 (cfg) + 0-1 (holidays) + 2-3 (ledger [Y,Y+1])
+ *                                        + 1 (AI) + 0-2 (extra year if outside [Y,Y+1]) + 1 (send) = 4-11 fetch
+ * - free-text AI null/unclear:           0-1 (token) + 0-1 (emp) + 0-1 (cfg) + 0-1 (holidays) + 2-3 (ledger [Y,Y+1])
+ *                                        + 1 (AI) + 0-1 (parseLog) + 1 (send) = 4-10 fetch
+ * - free-text no-AI unparsed:            0-1 (token) + 0-1 (emp) + 0-1 (parseLog) + 1 (send) = 1-4 fetch
+ */
+
+import { aiParseDetailed, type AiParsedResult, isTimeRequest } from "../ai/fallback";
+import {
+  buildBalanceCard,
+  buildFormCard,
+  buildRequestsCard,
+  buildTimeConfirmCard,
+  buildTimeFormCard,
+} from "../cards";
 import type { Env } from "../config";
 import { leaveBalance, remoteUsage } from "../domain/balance";
 import { parseDate } from "../domain/date";
-import type { ParsedRequest } from "../domain/types";
+import type { TimeRequest } from "../domain/timeRequest";
+import { DEFAULT_CONFIG, type ParsedRequest } from "../domain/types";
 import { createLarkClient } from "../lark/client";
 import { decryptLarkPayload } from "../lark/event";
 import { sendCard, sendText } from "../lark/im";
 import { getCachedTenantAccessToken } from "../lark/token";
-import { looksLikeRequest, parseMessage } from "../parser/rules";
+import { type ParseResult, parseMessage } from "../parser/rules";
+import { parseTimeMessage } from "../parser/timeRequest";
 import { createConfigRepo } from "../repo/config";
 import { createEmployeesRepo } from "../repo/employees";
 import { DEFAULT_TIMEZONE, todayInTimezone } from "../repo/fields";
+import { createHolidaysRepo } from "../repo/holidays";
 import { createLedgerRepo } from "../repo/ledger";
 import { createParseLogRepo } from "../repo/parselog";
 import { createRequestsRepo, type RequestSource } from "../repo/requests";
-import { evaluateRequest, saveDraft, subtractDays } from "./requestFlow";
+import {
+  evaluateRequest,
+  ledgerYearsToFetch,
+  saveDraft,
+  subtractDays,
+  type TimeDraftPayload,
+  yearsInRange,
+} from "./requestFlow";
+
+export const AI_FALLBACK_MIN_LEN = 2;
+export const AI_FALLBACK_MAX_LEN = 300;
+
+export function shouldCallAiFallback(trimmed: string, ruleResult: ParseResult): boolean {
+  if (ruleResult.ok) return false;
+  if (ruleResult.reason === "half_unspecified") return false;
+  if (trimmed.startsWith("/")) return false;
+  return trimmed.length >= AI_FALLBACK_MIN_LEN && trimmed.length <= AI_FALLBACK_MAX_LEN;
+}
+
+function canCallAiFallbackText(trimmed: string): boolean {
+  if (trimmed.startsWith("/")) return false;
+  return trimmed.length >= AI_FALLBACK_MIN_LEN && trimmed.length <= AI_FALLBACK_MAX_LEN;
+}
 
 export function inactiveUserReply(openId: string): string {
   return `Bot đang thử nghiệm, chưa mở cho bạn. Gửi mã này cho admin để được thêm: ${openId}`;
 }
 
 export const HELP_TEXT = [
-  "Hướng dẫn sử dụng HR Bot (nghỉ phép & remote):",
+  "Hướng dẫn sử dụng HR Bot (nghỉ phép, remote & đi trễ/về sớm):",
   "- /nghi : mở form xin nghỉ phép năm",
   "- /remote : mở form đăng ký remote",
+  "- /tre : mở form xin đi trễ",
+  "- /vesom : mở form xin về sớm",
   "- /phep : xem số ngày phép còn lại và số ngày remote trong tháng",
   "- /don : xem danh sách đơn (30 ngày gần nhất + sắp tới) và hủy đơn đang chờ",
   "- /help : xem hướng dẫn này",
@@ -34,6 +83,8 @@ export const HELP_TEXT = [
   '- "nghỉ chiều thứ 6"',
   '- "xin nghỉ 15/12 - 17/12 đi du lịch"',
   '- "wfh thứ 2 tuần sau"',
+  '- "mai em đi trễ 20ph vì kẹt xe"',
+  '- "về sớm lúc 16h hôm nay đón con"',
 ].join("\n");
 
 export interface ImMessageEvent {
@@ -127,6 +178,139 @@ export function parseImMessageEvent(payload: Record<string, unknown>): ImMessage
   return { eventId, openId, text };
 }
 
+async function sendFormDraft(
+  client: ReturnType<typeof createLarkClient>,
+  kv: Env["KV"],
+  openId: string,
+  today: string,
+  initial: ParsedRequest,
+  errorMessage?: string,
+): Promise<void> {
+  const requestId = crypto.randomUUID();
+  await Promise.all([
+    saveDraft(kv, requestId, {
+      openId,
+      req: initial,
+      source: "form",
+    }),
+    sendCard(
+      client,
+      openId,
+      buildFormCard({
+        requestId,
+        today,
+        initial,
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
+      }),
+    ),
+  ]);
+}
+
+async function sendTimeFormDraft(
+  client: ReturnType<typeof createLarkClient>,
+  kv: Env["KV"],
+  openId: string,
+  today: string,
+  initial: TimeDraftPayload,
+  errorMessage?: string,
+): Promise<void> {
+  const requestId = crypto.randomUUID();
+  await Promise.all([
+    saveDraft(kv, requestId, {
+      draftKind: "time",
+      openId,
+      timeReq: initial,
+      source: "form",
+    }),
+    sendCard(
+      client,
+      openId,
+      buildTimeFormCard({
+        requestId,
+        today,
+        initial,
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
+      }),
+    ),
+  ]);
+}
+
+async function sendTimeDraftOrForm(
+  client: ReturnType<typeof createLarkClient>,
+  kv: Env["KV"],
+  openId: string,
+  today: string,
+  req: TimeRequest,
+  source: RequestSource,
+): Promise<void> {
+  if (!req.reason?.trim()) {
+    await sendTimeFormDraft(client, kv, openId, today, req, "Bạn nhập lý do nhé.");
+    return;
+  }
+  const requestId = crypto.randomUUID();
+  await Promise.all([
+    saveDraft(kv, requestId, {
+      draftKind: "time",
+      openId,
+      timeReq: req,
+      source,
+    }),
+    sendCard(client, openId, buildTimeConfirmCard({ requestId, req })),
+  ]);
+}
+
+const UNPARSED_REPLY =
+  "Mình chưa hiểu rõ yêu cầu của bạn. Bạn có thể dùng /nghi, /remote, /tre, /vesom để điền form hoặc gõ /help để xem hướng dẫn nhé.";
+
+async function callAiFallbackWithLog(
+  text: string,
+  today: string,
+  env: Env,
+  fetchFn: typeof fetch,
+  ruleReason: string,
+): Promise<AiParsedResult | null> {
+  const startedAt = Date.now();
+  const detailed = await aiParseDetailed(text, today, env, { fetchFn });
+  const ms = Date.now() - startedAt;
+  const type = detailed.data
+    ? isTimeRequest(detailed.data)
+      ? detailed.data.kind
+      : detailed.data.type
+    : undefined;
+  console.log(
+    JSON.stringify({
+      action: "ai_fallback",
+      ruleReason,
+      result: detailed.result,
+      ...(type !== undefined ? { type } : {}),
+      ...(detailed.status !== undefined ? { status: detailed.status } : {}),
+      ms,
+    }),
+  );
+  return detailed.data;
+}
+
+async function replyUnparsed(
+  client: ReturnType<typeof createLarkClient>,
+  env: Env,
+  openId: string,
+  trimmed: string,
+  aiAttempted: boolean,
+): Promise<void> {
+  const tasks: Promise<unknown>[] = [sendText(client, openId, UNPARSED_REPLY)];
+  if (env.BASE_APP_TOKEN && env.TABLE_PARSELOG) {
+    const parseLogRepo = createParseLogRepo(client, env.BASE_APP_TOKEN, env.TABLE_PARSELOG);
+    tasks.push(
+      parseLogRepo.log({
+        text: trimmed,
+        aiResult: aiAttempted ? "null" : "",
+        finalResult: "unparsed",
+      }),
+    );
+  }
+  await Promise.all(tasks);
+}
+
 export async function handleImMessage(
   msg: ImMessageEvent,
   env: Env,
@@ -138,68 +322,94 @@ export async function handleImMessage(
 
   const token = await getCachedTenantAccessToken(env, fetchFn);
   const client = createLarkClient(env.LARK_DOMAIN, token, fetchFn);
-
-  // P1 Gate: only active employees in Employees table can use the bot.
-  const employeesRepo = createEmployeesRepo(client, env.BASE_APP_TOKEN, env.TABLE_EMPLOYEES, timeZone);
-  const employee = await employeesRepo.getByOpenId(msg.openId);
-  if (!employee || !employee.active) {
-    await sendText(client, msg.openId, inactiveUserReply(msg.openId));
-    return;
-  }
+  const employeesRepo = createEmployeesRepo(
+    client,
+    env.BASE_APP_TOKEN,
+    env.TABLE_EMPLOYEES,
+    timeZone,
+    env.KV,
+  );
 
   const trimmed = msg.text.trim();
   const cmd = trimmed.split(/\s+/)[0].toLowerCase();
 
-  if (cmd === "/help") {
-    await sendText(client, msg.openId, HELP_TEXT);
-    return;
-  }
+  if (
+    cmd === "/help" ||
+    cmd === "/nghi" ||
+    cmd === "/remote" ||
+    cmd === "/tre" ||
+    cmd === "/vesom" ||
+    cmd === "/phep" ||
+    cmd === "/don"
+  ) {
+    // P1 Gate: only active employees in Employees table can use the bot.
+    const employee = await employeesRepo.getByOpenId(msg.openId);
+    if (!employee || !employee.active) {
+      await sendText(client, msg.openId, inactiveUserReply(msg.openId));
+      return;
+    }
 
-  if (cmd === "/nghi" || cmd === "/remote") {
-    const type = cmd === "/remote" ? "remote" : "leave";
-    const requestId = crypto.randomUUID();
-    await saveDraft(env.KV, requestId, {
-      openId: employee.openId,
-      req: {
+    if (cmd === "/help") {
+      await sendText(client, msg.openId, HELP_TEXT);
+      return;
+    }
+
+    if (cmd === "/nghi" || cmd === "/remote") {
+      const type = cmd === "/remote" ? "remote" : "leave";
+      await sendFormDraft(client, env.KV, employee.openId, today, {
         type,
         start: today,
         startPart: "full",
         end: today,
         endPart: "full",
-      },
-      source: "form",
-    });
-    await sendCard(client, msg.openId, buildFormCard({ requestId, today, initial: { type } }));
-    return;
-  }
+      });
+      return;
+    }
 
-  if (cmd === "/phep") {
-    const { year, month } = parseDate(today);
-    const configRepo = createConfigRepo(client, env.BASE_APP_TOKEN, env.TABLE_CONFIG, env.KV);
-    const ledgerRepo = createLedgerRepo(client, env.BASE_APP_TOKEN, env.TABLE_LEDGER, timeZone);
+    if (cmd === "/tre" || cmd === "/vesom") {
+      const kind = cmd === "/vesom" ? "early" : "late";
+      await sendTimeFormDraft(client, env.KV, employee.openId, today, {
+        kind,
+        date: today,
+      });
+      return;
+    }
 
-    const [cfg, entries] = await Promise.all([
-      configRepo.getPolicyConfig(),
-      ledgerRepo.listByOpenIdYear(employee.openId, year),
-    ]);
+    if (cmd === "/phep") {
+      const { year, month } = parseDate(today);
+      const configRepo = createConfigRepo(client, env.BASE_APP_TOKEN, env.TABLE_CONFIG, env.KV);
+      const ledgerRepo = createLedgerRepo(client, env.BASE_APP_TOKEN, env.TABLE_LEDGER, timeZone);
 
-    const balance = leaveBalance(employee.probationPassDate, entries, today, cfg);
-    const remote = remoteUsage(entries, year, month);
-    await sendCard(
-      client,
-      msg.openId,
-      buildBalanceCard({
-        year,
-        month,
-        balance,
-        remote,
-        remoteCap: cfg.remoteMonthlyCap,
-      }),
-    );
-    return;
-  }
+      const cfg = await configRepo.getPolicyConfig();
+      const ledgerYears = employee.leaveExempt
+        ? [year]
+        : ledgerYearsToFetch([year], cfg.carryoverBaseYear);
+      const ledgerByYear = await Promise.all(
+        ledgerYears.map((y) => ledgerRepo.listByOpenIdYear(employee.openId, y)),
+      );
+      const entries = ledgerByYear.flat();
 
-  if (cmd === "/don") {
+      const remote = remoteUsage(entries, year, month);
+      const card = employee.leaveExempt
+        ? buildBalanceCard({
+            year,
+            month,
+            leaveExempt: true,
+            remote,
+            remoteCap: cfg.remoteMonthlyCap,
+          })
+        : buildBalanceCard({
+            year,
+            month,
+            balance: leaveBalance(employee.probationPassDate, entries, today, cfg),
+            remote,
+            remoteCap: cfg.remoteMonthlyCap,
+          });
+      await sendCard(client, msg.openId, card);
+      return;
+    }
+
+    // cmd === "/don"
     const fromDate = subtractDays(today, 30);
     const requestsRepo = createRequestsRepo(
       client,
@@ -216,43 +426,169 @@ export async function handleImMessage(
     return;
   }
 
-  // Free-text request: rule parser first, then AI fallback if it looks like a request.
-  let parsed: ParsedRequest | null = null;
-  let aiAttempted = false;
-
-  const ruleResult = parseMessage(trimmed, today);
-  if (ruleResult.ok) {
-    parsed = ruleResult.data;
-  } else if (looksLikeRequest(trimmed)) {
-    aiAttempted = true;
-    parsed = await aiParse(trimmed, today, env, { fetchFn });
+  // Free-text message: run late/early time parser FIRST.
+  const timeResult = parseTimeMessage(trimmed, today);
+  if (timeResult.ok) {
+    const employee = await employeesRepo.getByOpenId(msg.openId);
+    if (!employee || !employee.active) {
+      await sendText(client, msg.openId, inactiveUserReply(msg.openId));
+      return;
+    }
+    await sendTimeDraftOrForm(client, env.KV, employee.openId, today, timeResult.data, "rule");
+    return;
   }
 
-  if (!parsed) {
-    if (env.BASE_APP_TOKEN && env.TABLE_PARSELOG) {
-      const parseLogRepo = createParseLogRepo(client, env.BASE_APP_TOKEN, env.TABLE_PARSELOG);
-      await parseLogRepo.log({
-        text: trimmed,
-        aiResult: aiAttempted ? "null" : "",
-        finalResult: "unparsed",
-      });
+  if (timeResult.reason === "time_unspecified" && timeResult.partial) {
+    const employee = await employeesRepo.getByOpenId(msg.openId);
+    if (!employee || !employee.active) {
+      await sendText(client, msg.openId, inactiveUserReply(msg.openId));
+      return;
     }
-    await sendText(
+    const { kind, date, reason } = timeResult.partial;
+    const errorMessage = kind === "late" ? "Bạn đến lúc mấy giờ?" : "Bạn về lúc mấy giờ?";
+    await sendTimeFormDraft(
       client,
-      msg.openId,
-      "Mình chưa hiểu rõ yêu cầu của bạn. Bạn có thể dùng /nghi, /remote để điền form hoặc gõ /help để xem hướng dẫn nhé.",
+      env.KV,
+      employee.openId,
+      today,
+      { kind, date, ...(reason ? { reason } : {}) },
+      errorMessage,
     );
     return;
   }
 
-  const requestId = crypto.randomUUID();
-  const source: RequestSource = aiAttempted ? "ai" : "rule";
-  await saveDraft(env.KV, requestId, {
-    openId: employee.openId,
-    req: parsed,
-    source,
-  });
+  if (timeResult.reason === "ambiguous") {
+    const willCallAi = canCallAiFallbackText(trimmed);
+    const [employee, parsed] = await Promise.all([
+      employeesRepo.getByOpenId(msg.openId),
+      willCallAi
+        ? callAiFallbackWithLog(trimmed, today, env, fetchFn, "time_ambiguous")
+        : Promise.resolve(null),
+    ]);
+    if (!employee || !employee.active) {
+      await sendText(client, msg.openId, inactiveUserReply(msg.openId));
+      return;
+    }
+    if (!parsed) {
+      await replyUnparsed(client, env, msg.openId, trimmed, willCallAi);
+      return;
+    }
+    if (isTimeRequest(parsed)) {
+      await sendTimeDraftOrForm(client, env.KV, employee.openId, today, parsed, "ai");
+      return;
+    }
+    const requestId = crypto.randomUUID();
+    const evaluated = await evaluateRequest(
+      client,
+      env,
+      employee,
+      requestId,
+      parsed,
+      today,
+      timeZone,
+    );
+    await Promise.all([
+      saveDraft(env.KV, requestId, {
+        openId: employee.openId,
+        req: parsed,
+        source: "ai",
+      }),
+      sendCard(client, msg.openId, evaluated.card),
+    ]);
+    return;
+  }
 
+  // timeResult.reason === "not_time" -> existing leave/remote flow unchanged.
+  const ruleResult = parseMessage(trimmed, today);
+
+  if (!ruleResult.ok && ruleResult.reason === "half_unspecified") {
+    const employee = await employeesRepo.getByOpenId(msg.openId);
+    if (!employee || !employee.active) {
+      await sendText(client, msg.openId, inactiveUserReply(msg.openId));
+      return;
+    }
+    const { type, date } = ruleResult.partial;
+    const typeLabel = type === "remote" ? "remote" : "nghỉ";
+    await sendFormDraft(
+      client,
+      env.KV,
+      employee.openId,
+      today,
+      {
+        type,
+        start: date,
+        startPart: "morning",
+        end: date,
+        endPart: "morning",
+      },
+      `Bạn muốn ${typeLabel} buổi sáng hay buổi chiều? Chọn buổi rồi bấm Xem lại nhé.`,
+    );
+    return;
+  }
+
+  const willCallAi = shouldCallAiFallback(trimmed, ruleResult);
+  if (!ruleResult.ok && !willCallAi) {
+    const employee = await employeesRepo.getByOpenId(msg.openId);
+    if (!employee || !employee.active) {
+      await sendText(client, msg.openId, inactiveUserReply(msg.openId));
+      return;
+    }
+    await replyUnparsed(client, env, msg.openId, trimmed, false);
+    return;
+  }
+
+  const holidayYears = ruleResult.ok
+    ? yearsInRange(ruleResult.data.start, ruleResult.data.end)
+    : (() => {
+        const y = parseDate(today).year;
+        return [y, y + 1];
+      })();
+  const ledgerYears = ruleResult.ok
+    ? ruleResult.data.type === "leave"
+      ? ledgerYearsToFetch(holidayYears, DEFAULT_CONFIG.carryoverBaseYear)
+      : holidayYears
+    : ledgerYearsToFetch(holidayYears, DEFAULT_CONFIG.carryoverBaseYear);
+
+  const configRepo = createConfigRepo(client, env.BASE_APP_TOKEN, env.TABLE_CONFIG, env.KV);
+  const holidaysRepo = createHolidaysRepo(
+    client,
+    env.BASE_APP_TOKEN,
+    env.TABLE_HOLIDAYS,
+    timeZone,
+    env.KV,
+  );
+  const ledgerRepo = createLedgerRepo(client, env.BASE_APP_TOKEN, env.TABLE_LEDGER, timeZone);
+
+  const [employee, cfg, holidays, ledgerByYear, parsed] = await Promise.all([
+    employeesRepo.getByOpenId(msg.openId),
+    configRepo.getPolicyConfig(),
+    env.BASE_APP_TOKEN && env.TABLE_HOLIDAYS
+      ? holidaysRepo.listYears(holidayYears)
+      : Promise.resolve(new Set<string>()),
+    Promise.all(ledgerYears.map((y) => ledgerRepo.listByOpenIdYear(msg.openId, y))),
+    ruleResult.ok
+      ? Promise.resolve(ruleResult.data)
+      : callAiFallbackWithLog(trimmed, today, env, fetchFn, ruleResult.reason),
+  ]);
+
+  // P1 Gate: inactive/missing users get inactive reply; any AI result is discarded.
+  if (!employee || !employee.active) {
+    await sendText(client, msg.openId, inactiveUserReply(msg.openId));
+    return;
+  }
+
+  if (!parsed) {
+    await replyUnparsed(client, env, msg.openId, trimmed, willCallAi);
+    return;
+  }
+
+  if (isTimeRequest(parsed)) {
+    await sendTimeDraftOrForm(client, env.KV, employee.openId, today, parsed, "ai");
+    return;
+  }
+
+  const requestId = crypto.randomUUID();
+  const source: RequestSource = willCallAi ? "ai" : "rule";
   const evaluated = await evaluateRequest(
     client,
     env,
@@ -261,6 +597,21 @@ export async function handleImMessage(
     parsed,
     today,
     timeZone,
+    {
+      cfg,
+      holidays,
+      holidayYears,
+      existing: ledgerByYear.flat(),
+      ledgerYears,
+    },
   );
-  await sendCard(client, msg.openId, evaluated.card);
+
+  await Promise.all([
+    saveDraft(env.KV, requestId, {
+      openId: employee.openId,
+      req: parsed,
+      source,
+    }),
+    sendCard(client, msg.openId, evaluated.card),
+  ]);
 }

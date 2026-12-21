@@ -1,19 +1,23 @@
 import type { DayPart, ParsedRequest, RequestType } from "../domain/types";
 import {
+  type MonthModifier,
   type NormalizedText,
   type VietnameseWeekday,
   type WeekModifier,
+  getVietnameseWeekday,
   normalizeWithMap,
   resolveAbsoluteDate,
+  resolveNthWeekdayOfMonth,
   resolveRelativeDate,
   resolveWeekday,
 } from "./dates";
 
 export type ParseResult =
   | { ok: true; data: ParsedRequest }
-  | { ok: false; reason: "no_type" | "no_date" | "ambiguous" | "invalid_range" };
+  | { ok: false; reason: "no_type" | "no_date" | "ambiguous" | "invalid_range" }
+  | { ok: false; reason: "half_unspecified"; partial: { type: RequestType; date: string } };
 
-interface Span {
+export interface Span {
   start: number;
   end: number;
 }
@@ -42,14 +46,20 @@ interface DateAtom {
 }
 
 const LEAVE_PATTERNS = [
-  /\b(?:xin\s+)?nghi\s+phep\b/g,
-  /\b(?:xin\s+)?nghi\b/g,
-  /\b(?:xin\s+)?off\b/g,
+  /\b(?:muon\s+)?(?:xin\s+)?nghi\s+phep\b/g,
+  /\b(?:muon\s+)?(?:xin\s+)?nghi\b/g,
+  /\b(?:muon\s+)?(?:xin\s+)?off\b/g,
 ];
 
 const REMOTE_PATTERNS = [
-  /\b(?:xin\s+)?(?:remote|wfh|work\s+from\s+home)\b/g,
-  /\b(?:xin\s+)?lam\s+(?:viec\s+)?(?:o\s+nha|tai\s+nha|online)\b/g,
+  /\b(?:muon\s+)?(?:xin\s+)?(?:remote|wfh|work\s+from\s+home)\b/g,
+  /\b(?:muon\s+)?(?:xin\s+)?lam\s+(?:viec\s+)?(?:o\s+nha|tai\s+nha|online)\b/g,
+  /\b(?:muon\s+)?(?:xin\s+)?o\s+nha\s+lam(?:\s+viec)?\b/g,
+];
+
+// Standalone "ở/tại nhà" counts as remote only when there is no leave keyword (e.g. "nghỉ ốm ở nhà" is leave).
+const REMOTE_LOCATION_ONLY_PATTERNS = [
+  /\b(?:muon\s+)?(?:xin\s+)?(?:o|tai)\s+nha\b/g,
 ];
 
 // Standalone "này" (accented) means "this", not "today"; "nghĩ"/"nghị" are not "nghỉ".
@@ -76,26 +86,26 @@ const NAY_DEMONSTRATIVE_PREDECESSORS = new Set([
 ]);
 
 const AMBIGUOUS_PHRASES_RE =
-  /\b(?:dau\s+tuan|cuoi\s+tuan|giua\s+tuan|het\s+tuan|dau\s+thang|cuoi\s+thang|giua\s+thang|het\s+thang|may\s+hom|may\s+ngay|vai\s+hom|vai\s+ngay|it\s+hom|it\s+ngay|mai\s+mot|hom\s+sau|bua\s+sau)\b/;
+  /\b(?:dau\s+tuan|cuoi\s+tuan|giua\s+tuan|het\s+tuan|het\s+thang|may\s+hom|may\s+ngay|vai\s+hom|vai\s+ngay|it\s+hom|it\s+ngay|mai\s+mot|hom\s+sau|bua\s+sau)\b/;
 
-const STANDALONE_WEEK_OR_MONTH_RE =
-  /\b(?:tuan\s+(?:nay|sau|toi)|thang\s+(?:nay|sau|toi))\b/g;
+const STANDALONE_MONTH_OR_ORDINAL_RE =
+  /\b(?:tuan\s+(?:nay|sau|toi)|thang\s+(?:\d{1,2}|nay|sau|toi)|dau\s+tien|cuoi\s+cung|dau\s+thang|cuoi\s+thang|giua\s+thang)\b/g;
 
 const RANGE_CONNECTOR_RE =
   /^\s*(?:(?:cho\s+)?(?:den|toi)(?:\s+het(?:\s+ngay)?)?|-|–|—|->|→)\s*$/;
 
 const PART_PREFIX_RE =
-  /(?:(?:(?:tu\s+)?(?:buoi\s+)?sang\s+(?:den|toi|-|–|—|->|→)\s+(?:buoi\s+)?chieu|(?:vao\s+)?(?:nua\s+ngay\s+)?(?:buoi\s+)?(sang|chieu)(?:\s+nua\s+ngay)?|(ca\s+ngay|nguyen\s+ngay|full\s+ngay))\s+(?:(?:vao|ngay|hom)\s+)*|(?:(?:vao|ngay|hom)\s+)+)$/;
+  /(?:(?:(?:tu\s+)?(?:buoi\s+)?sang\s+(?:den|toi|-|–|—|->|→)\s+(?:buoi\s+)?chieu|(?:vao\s+)?(?:nua\s+(?:ngay|buoi)\s+)?(?:buoi\s+)?(sang|chieu)(?:\s+nua\s+(?:ngay|buoi))?|(ca\s+ngay|nguyen\s+ngay|full\s+ngay))\s+(?:(?:vao|ngay|hom)\s+)*|(?:(?:vao|ngay|hom)\s+)+)$/;
 
 const PART_SUFFIX_RE =
-  /^(?:\s+(?:tu\s+)?(?:buoi\s+)?sang\s+(?:den|toi|-|–|—|->|→)\s+(?:buoi\s+)?chieu|\s+(?:vao\s+)?(?:nua\s+ngay\s+)?(?:buoi\s+)?(sang|chieu)(?:\s+nua\s+ngay)?|\s+(ca\s+ngay|nguyen\s+ngay|full\s+ngay)|\s+nua\s+ngay)\b/;
+  /^(?:\s+(?:tu\s+)?(?:buoi\s+)?sang\s+(?:den|toi|-|–|—|->|→)\s+(?:buoi\s+)?chieu|\s+(?:vao\s+)?(?:nua\s+(?:ngay|buoi)\s+)?(?:buoi\s+)?(sang|chieu)(?:\s+nua\s+(?:ngay|buoi))?|\s+(ca\s+ngay|nguyen\s+ngay|full\s+ngay)|\s+nua\s+(?:ngay|buoi))\b/;
 
 const FULL_DAY_RANGE_PART_RE =
   /(?:buoi\s+)?sang\s+(?:den|toi|-|–|—|->|→)\s+(?:buoi\s+)?chieu/;
 
-const HALF_DAY_WORD_RE = /\bnua\s+ngay\b/;
+const HALF_DAY_WORD_RE = /\bnua\s+(?:ngay|buoi)\b/;
 
-function getOriginalSlice(norm: NormalizedText, start: number, end: number): string {
+export function getOriginalSlice(norm: NormalizedText, start: number, end: number): string {
   return norm.original.slice(norm.origStart[start], norm.origEnd[end - 1]);
 }
 
@@ -117,6 +127,18 @@ function isValidNghiMatch(norm: NormalizedText, matchStart: number, matchText: s
   return true;
 }
 
+function trimInvalidMuonPrefix(norm: NormalizedText, matchStart: number, matchText: string): number {
+  const muonPrefix = /^muon\s+/.exec(matchText);
+  if (!muonPrefix) return matchStart;
+  const origMuon = getOriginalSlice(norm, matchStart, matchStart + 4)
+    .normalize("NFC")
+    .toLowerCase();
+  if (origMuon === "muốn" || origMuon === "muon") {
+    return matchStart;
+  }
+  return matchStart + muonPrefix[0].length;
+}
+
 function scanType(norm: NormalizedText): TypeScanResult {
   const leaveMatches: TypeMatch[] = [];
   const remoteMatches: TypeMatch[] = [];
@@ -128,9 +150,10 @@ function scanType(norm: NormalizedText): TypeScanResult {
       if (!isValidNghiMatch(norm, m.index, m[0])) {
         continue;
       }
+      const start = trimInvalidMuonPrefix(norm, m.index, m[0]);
       leaveMatches.push({
         type: "leave",
-        span: { start: m.index, end: m.index + m[0].length },
+        span: { start, end: m.index + m[0].length },
       });
     }
   }
@@ -139,10 +162,25 @@ function scanType(norm: NormalizedText): TypeScanResult {
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(norm.normalized)) !== null) {
+      const start = trimInvalidMuonPrefix(norm, m.index, m[0]);
       remoteMatches.push({
         type: "remote",
-        span: { start: m.index, end: m.index + m[0].length },
+        span: { start, end: m.index + m[0].length },
       });
+    }
+  }
+
+  if (leaveMatches.length === 0) {
+    for (const re of REMOTE_LOCATION_ONLY_PATTERNS) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(norm.normalized)) !== null) {
+        const start = trimInvalidMuonPrefix(norm, m.index, m[0]);
+        remoteMatches.push({
+          type: "remote",
+          span: { start, end: m.index + m[0].length },
+        });
+      }
     }
   }
 
@@ -195,15 +233,102 @@ function parseWeekModifier(raw: string | undefined): WeekModifier | undefined {
   return undefined;
 }
 
-interface RawAtom {
+const ORDINAL_MAP: Record<string, number | "last"> = {
+  "dau tien": 1,
+  "thu nhat": 1,
+  "thu hai": 2,
+  "thu ba": 3,
+  "thu tu": 4,
+  "thu nam": 5,
+  "cuoi cung": "last",
+  cuoi: "last",
+};
+
+function parseMonthSpec(raw: string): number | MonthModifier {
+  if (raw === "nay") return "this";
+  if (raw === "sau" || raw === "toi") return "next";
+  return Number(raw);
+}
+
+const WORD_WEEKDAY_MAP: Record<string, VietnameseWeekday> = {
+  hai: 2,
+  ba: 3,
+  tu: 4,
+  nam: 5,
+  sau: 6,
+  bay: 7,
+};
+
+// Original accented forms required when preceded by accented "thứ" (rejects "thứ từ", "thứ tự", "thứ sau", etc.).
+const VALID_ACCENTED_WEEKDAY_WORDS: Record<string, string> = {
+  tu: "tư",
+  nam: "năm",
+  sau: "sáu",
+  bay: "bảy",
+};
+
+function isValidWordWeekday(
+  norm: NormalizedText,
+  matchStart: number,
+  matchText: string,
+  word: string,
+): boolean {
+  const origThu = getOriginalSlice(norm, matchStart, matchStart + 3)
+    .normalize("NFC")
+    .toLowerCase();
+  if (origThu !== "thứ" && origThu !== "thu") {
+    return false;
+  }
+  const expectedAccented = VALID_ACCENTED_WEEKDAY_WORDS[word];
+  if (!expectedAccented) {
+    return true;
+  }
+  const prefixLen = /^thu\s+/.exec(matchText)![0].length;
+  const wordStart = matchStart + prefixLen;
+  const origWord = getOriginalSlice(norm, wordStart, wordStart + word.length)
+    .normalize("NFC")
+    .toLowerCase();
+  if (origWord === expectedAccented) {
+    return true;
+  }
+  return origThu === "thu" && origWord === word;
+}
+
+const DAY_PREFIX_ACCENTS: Record<string, ReadonlySet<string>> = {
+  ngay: new Set(["ngày", "ngay"]),
+  mung: new Set(["mùng", "mung"]),
+  mong: new Set(["mồng", "mong"]),
+};
+const VALID_THANG_WORDS = new Set(["tháng", "thang"]);
+const VALID_NAM_WORDS = new Set(["năm", "nam"]);
+
+function isValidOriginalWord(
+  norm: NormalizedText,
+  wordStart: number,
+  wordLen: number,
+  allowed: ReadonlySet<string>,
+): boolean {
+  const orig = getOriginalSlice(norm, wordStart, wordStart + wordLen)
+    .normalize("NFC")
+    .toLowerCase();
+  return allowed.has(orig);
+}
+
+const SHARED_MONTH_START_RE =
+  /\b(?:(ngay|mung|mong)\s+)?(\d{1,2})\s*(?:(?:buoi\s+)?(?:sang|chieu)\s+)?(?:(?:cho\s+)?(?:den|toi)(?:\s+het(?:\s+ngay)?)?|-|–|—|->|→)\s*(?:(?:(?:nua\s+(?:ngay|buoi)\s+)?(?:buoi\s+)?(?:sang|chieu)(?:\s+nua\s+(?:ngay|buoi))?|(?:ca|nguyen|full)\s+ngay)\s+)?(?:(?:vao|ngay|hom)\s+)*$/;
+
+export type RawAtomKind = "absolute" | "weekday" | "nth_weekday" | "relative";
+
+export interface RawAtom {
   start: number;
   end: number;
   date: string;
+  kind: RawAtomKind;
   weekday?: VietnameseWeekday;
   weekModifier?: WeekModifier;
 }
 
-function findRawDateAtoms(norm: NormalizedText, today: string): RawAtom[] {
+export function findRawDateAtoms(norm: NormalizedText, today: string): RawAtom[] {
   const text = norm.normalized;
   const occupied: Span[] = [];
   const atoms: RawAtom[] = [];
@@ -221,7 +346,7 @@ function findRawDateAtoms(norm: NormalizedText, today: string): RawAtom[] {
   while ((m = isoRe.exec(text)) !== null) {
     const resolved = resolveAbsoluteDate(Number(m[4]), Number(m[3]), Number(m[1]), today);
     if (resolved) {
-      claim({ start: m.index, end: m.index + m[0].length, date: resolved });
+      claim({ start: m.index, end: m.index + m[0].length, date: resolved, kind: "absolute" });
     }
   }
 
@@ -232,28 +357,131 @@ function findRawDateAtoms(norm: NormalizedText, today: string): RawAtom[] {
     const year = m[4] ? Number(m[4]) : undefined;
     const resolved = resolveAbsoluteDate(Number(m[1]), Number(m[3]), year, today);
     if (resolved) {
-      claim({ start: m.index, end: m.index + m[0].length, date: resolved });
+      claim({ start: m.index, end: m.index + m[0].length, date: resolved, kind: "absolute" });
     }
   }
 
-  // 3. Weekdays: thứ 2..7, t2..t7, chủ nhật, cn + optional tuần này/sau/tới
+  // 3. Weekdays: thứ 2..7, thứ hai..bảy, t2..t7, chủ nhật, cn + optional tuần này/sau/tới or Nth-weekday-of-month suffix
   const weekdayRe =
-    /\b(?:thu\s*([2-7])|t([2-7])|(chu\s+nhat|cn))(?:\s+(tuan\s+(?:nay|sau|toi)))?\b/g;
+    /\b(?:thu\s*([2-7])|thu\s+(hai|ba|tu|nam|sau|bay)|t([2-7])|(chu\s+nhat|cn))(?:\s+(?:(tuan\s+(?:nay|sau|toi))|(dau\s+tien|thu\s+nhat|thu\s+hai|thu\s+ba|thu\s+tu|thu\s+nam|cuoi\s+cung|cuoi)\s+(?:(?:cua|trong)\s+)?thang\s+(\d{1,2}|nay|sau|toi)))?\b/g;
   while ((m = weekdayRe.exec(text)) !== null) {
-    const numStr = m[1] ?? m[2];
-    const weekday: VietnameseWeekday = numStr ? (Number(numStr) as VietnameseWeekday) : 8;
-    const modifier = parseWeekModifier(m[4]);
+    if (overlapsAny(m.index, m.index + m[0].length, occupied)) continue;
+    if (m[2] && !isValidWordWeekday(norm, m.index, m[0], m[2])) {
+      continue;
+    }
+    const numStr = m[1] ?? m[3];
+    const weekday: VietnameseWeekday = numStr
+      ? (Number(numStr) as VietnameseWeekday)
+      : m[2]
+        ? WORD_WEEKDAY_MAP[m[2]]
+        : 8;
+    if (m[6] && m[7]) {
+      const nth = ORDINAL_MAP[m[6]];
+      const resolved = resolveNthWeekdayOfMonth(weekday, nth, parseMonthSpec(m[7]), today);
+      if (resolved) {
+        claim({
+          start: m.index,
+          end: m.index + m[0].length,
+          date: resolved,
+          kind: "nth_weekday",
+        });
+      }
+      continue;
+    }
+    const modifier = parseWeekModifier(m[5]);
     const resolved = resolveWeekday(weekday, today, modifier);
     claim({
       start: m.index,
       end: m.index + m[0].length,
       date: resolved,
+      kind: "weekday",
       weekday,
       weekModifier: modifier,
     });
   }
 
-  // 4. Relative dates: hôm nay, bữa nay, ngày mai, mai, ngày mốt, ngày kia, mốt, nay
+  // 4. Word absolute date: (ngay|mung|mong)? D thang M( nam YYYY)?
+  //    Plus shared-month range start day: "(ngay|mung|mong)? D1 <connector> (ngay|mung|mong)? D2 thang M( nam YYYY)?"
+  const wordDateRe =
+    /\b(?:(ngay|mung|mong)\s+)?(\d{1,2})\s+(thang)\s+(\d{1,2})(?:\s+(nam)\s+(\d{4}))?\b/g;
+  const wordDateEntries: Array<{ atom: RawAtom; month: number; year?: number }> = [];
+  while ((m = wordDateRe.exec(text)) !== null) {
+    const prefix = m[1];
+    const dayStr = m[2];
+    const monthStr = m[4];
+    const hasNam = Boolean(m[5]);
+    const yearStr = m[6];
+
+    const prefixLen = prefix ? prefix.length : 0;
+    const dayOffset = prefix ? m[0].indexOf(dayStr, prefixLen) : 0;
+    const thangOffset = m[0].indexOf("thang", dayOffset + dayStr.length);
+    if (!isValidOriginalWord(norm, m.index + thangOffset, 5, VALID_THANG_WORDS)) {
+      continue;
+    }
+
+    let start = m.index;
+    if (prefix && !isValidOriginalWord(norm, m.index, prefixLen, DAY_PREFIX_ACCENTS[prefix])) {
+      start = m.index + dayOffset;
+    }
+
+    let end = m.index + m[0].length;
+    let year = yearStr ? Number(yearStr) : undefined;
+    if (hasNam) {
+      const monthOffset = m[0].indexOf(monthStr, thangOffset + 5);
+      const namOffset = m[0].indexOf("nam", monthOffset + monthStr.length);
+      if (!isValidOriginalWord(norm, m.index + namOffset, 3, VALID_NAM_WORDS)) {
+        year = undefined;
+        end = m.index + monthOffset + monthStr.length;
+      }
+    }
+
+    if (overlapsAny(start, end, occupied)) continue;
+    const month = Number(monthStr);
+    const resolved = resolveAbsoluteDate(Number(dayStr), month, year, today);
+    if (resolved) {
+      const atom: RawAtom = { start, end, date: resolved, kind: "absolute" };
+      if (claim(atom)) {
+        wordDateEntries.push({ atom, month, year });
+      }
+    }
+  }
+
+  for (const entry of wordDateEntries) {
+    const endAtom = entry.atom;
+    let leftBound = 0;
+    for (const s of occupied) {
+      if (s.end <= endAtom.start && s.end > leftBound) {
+        leftBound = s.end;
+      }
+    }
+    const before = text.slice(leftBound, endAtom.start);
+    const startMatch = SHARED_MONTH_START_RE.exec(before);
+    if (!startMatch) continue;
+
+    const prefix = startMatch[1];
+    const dayStr = startMatch[2];
+    const prefixLen = prefix ? prefix.length : 0;
+    const dayOffset = prefix ? startMatch[0].indexOf(dayStr, prefixLen) : 0;
+
+    let start = leftBound + startMatch.index;
+    if (prefix && !isValidOriginalWord(norm, start, prefixLen, DAY_PREFIX_ACCENTS[prefix])) {
+      start = leftBound + startMatch.index + dayOffset;
+    }
+    const end = leftBound + startMatch.index + dayOffset + dayStr.length;
+
+    const resolved = resolveAbsoluteDate(Number(dayStr), entry.month, entry.year, today);
+    if (!resolved) {
+      // Invalid start day paired with this month (e.g. "30 đến 2 tháng 2"): drop endAtom so "thang M" triggers ambiguous.
+      const atomIdx = atoms.indexOf(endAtom);
+      if (atomIdx !== -1) atoms.splice(atomIdx, 1);
+      const occIdx = occupied.findIndex((s) => s.start === endAtom.start && s.end === endAtom.end);
+      if (occIdx !== -1) occupied.splice(occIdx, 1);
+      continue;
+    }
+    claim({ start, end, date: resolved, kind: "absolute" });
+  }
+
+  // 5. Relative dates: hôm nay, bữa nay, ngày mai, mai, ngày mốt, ngày kia, mốt, nay
   const relRe = /\b(hom\s+nay|bua\s+nay|ngay\s+mai|ngay\s+kia|ngay\s+mot|mai|mot|nay)\b/g;
   while ((m = relRe.exec(text)) !== null) {
     if (overlapsAny(m.index, m.index + m[0].length, occupied)) continue;
@@ -271,11 +499,83 @@ function findRawDateAtoms(norm: NormalizedText, today: string): RawAtom[] {
       start: m.index,
       end: m.index + m[0].length,
       date: resolveRelativeDate(kind, today),
+      kind: "relative",
     });
   }
 
   atoms.sort((a, b) => a.start - b.start);
   return atoms;
+}
+
+const WEEKDAY_DATE_GAP_RE = /^(?:[\s,()]|\bngay\b)*$/;
+
+function isBareWeekdayAtom(atom: RawAtom): boolean {
+  return atom.kind === "weekday" && atom.weekday !== undefined && atom.weekModifier === undefined;
+}
+
+/**
+ * Merge a bare weekday atom with an immediately adjacent absolute date atom
+ * (e.g. "thứ tư 2/12", "2/12 (thứ 4)", "thứ tư, ngày 2/12").
+ * Returns "ambiguous" if the weekday does not match the calendar date's actual weekday.
+ */
+export function mergeWeekdayAndAbsoluteAtoms(
+  norm: NormalizedText,
+  rawAtoms: RawAtom[],
+): { atoms: RawAtom[]; error?: "ambiguous" } {
+  const text = norm.normalized;
+  const merged: RawAtom[] = [];
+  let i = 0;
+
+  while (i < rawAtoms.length) {
+    const curr = rawAtoms[i];
+    const next = i + 1 < rawAtoms.length ? rawAtoms[i + 1] : undefined;
+
+    if (next) {
+      const weekdayAtom = isBareWeekdayAtom(curr) && next.kind === "absolute"
+        ? curr
+        : curr.kind === "absolute" && isBareWeekdayAtom(next)
+          ? next
+          : undefined;
+      const absAtom = weekdayAtom === curr ? next : curr;
+
+      if (weekdayAtom) {
+        const gap = text.slice(curr.end, next.start);
+        if (WEEKDAY_DATE_GAP_RE.test(gap)) {
+          if (getVietnameseWeekday(absAtom.date) !== weekdayAtom.weekday) {
+            return { atoms: [], error: "ambiguous" };
+          }
+          let start = curr.start;
+          let end = next.end;
+          if (gap.includes("(")) {
+            const closeMatch = /^\s*\)/.exec(text.slice(next.end));
+            if (closeMatch) {
+              end += closeMatch[0].length;
+            }
+          }
+          if (gap.includes(")")) {
+            const prevEnd = merged.length > 0 ? merged[merged.length - 1].end : 0;
+            const openMatch = /\(\s*$/.exec(text.slice(prevEnd, curr.start));
+            if (openMatch) {
+              start -= openMatch[0].length;
+            }
+          }
+          merged.push({
+            start,
+            end,
+            date: absAtom.date,
+            kind: "absolute",
+          });
+          i += 2;
+          continue;
+        }
+      }
+    }
+
+    merged.push(curr);
+    i += 1;
+  }
+
+  return { atoms: merged };
 }
 
 function attachPartsAndPrefixes(
@@ -362,15 +662,12 @@ function attachPartsAndPrefixes(
         hasExplicitPart = true;
         end += suffixText.length;
       } else {
-        // Standalone "nửa ngày" after date without sáng/chiều
+        // Standalone "nửa ngày" / "nửa buổi" after date without sáng/chiều
         end += suffixText.length;
-        if (!hasExplicitPart) {
-          return { atoms: [], error: "ambiguous" };
-        }
       }
     }
 
-    if (hasHalfDayWord && !hasExplicitPart) {
+    if (hasHalfDayWord && hasExplicitPart && part === "full") {
       return { atoms: [], error: "ambiguous" };
     }
 
@@ -390,28 +687,88 @@ function attachPartsAndPrefixes(
   return { atoms };
 }
 
+const UNATTACHED_HALF_PART_RE =
+  /\b(?:nua\s+(?:ngay|buoi)\s+(?:buoi\s+)?(sang|chieu)|(?:buoi\s+)?(sang|chieu)\s+nua\s+(?:ngay|buoi)|(?:vao\s+)?buoi\s+(sang|chieu))\b/g;
+
+function findHalfDaySpans(norm: NormalizedText): Span[] {
+  const spans: Span[] = [];
+  const halfRe = /\bnua\s+(?:ngay|buoi)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = halfRe.exec(norm.normalized)) !== null) {
+    spans.push({ start: m.index, end: m.index + m[0].length });
+  }
+  return spans;
+}
+
+function resolveSingleDateHalfDay(
+  norm: NormalizedText,
+  type: RequestType,
+  date: string,
+  hasExplicitPart: boolean,
+  currentPart: DayPart,
+  atomSpans: Span[],
+  halfDaySpans: Span[],
+):
+  | { ok: true; part: DayPart; extraRemovedSpans: Span[] }
+  | { ok: false; reason: "ambiguous" }
+  | { ok: false; reason: "half_unspecified"; partial: { type: RequestType; date: string } } {
+  const outsideAtoms = (s: Span) => atomSpans.every((a) => s.end <= a.start || s.start >= a.end);
+
+  if (hasExplicitPart) {
+    if (currentPart === "full") {
+      return { ok: false, reason: "ambiguous" };
+    }
+    return {
+      ok: true,
+      part: currentPart,
+      extraRemovedSpans: halfDaySpans.filter(outsideAtoms),
+    };
+  }
+
+  const foundParts = new Set<DayPart>();
+  const matchedSpans: Span[] = [];
+  UNATTACHED_HALF_PART_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = UNATTACHED_HALF_PART_RE.exec(norm.normalized)) !== null) {
+    const span = { start: m.index, end: m.index + m[0].length };
+    if (!outsideAtoms(span)) continue;
+    const rawPart = m[1] ?? m[2] ?? m[3];
+    foundParts.add(rawPart === "sang" ? "morning" : "afternoon");
+    matchedSpans.push(span);
+  }
+
+  if (foundParts.size > 1) {
+    return { ok: false, reason: "ambiguous" };
+  }
+  if (foundParts.size === 1) {
+    const [resolvedPart] = foundParts;
+    return {
+      ok: true,
+      part: resolvedPart,
+      extraRemovedSpans: [...matchedSpans, ...halfDaySpans.filter(outsideAtoms)],
+    };
+  }
+
+  return {
+    ok: false,
+    reason: "half_unspecified",
+    partial: { type, date },
+  };
+}
+
 function hasAmbiguousPhrases(norm: NormalizedText, atoms: DateAtom[]): boolean {
   const text = norm.normalized;
   if (AMBIGUOUS_PHRASES_RE.test(text)) {
     return true;
   }
 
-  // Standalone "nửa ngày" when not already consumed by a date atom with explicit sáng/chiều.
-  const halfRe = /\bnua\s+ngay\b/g;
+  // Standalone week/month/ordinal phrases not attached to a claimed date atom.
+  STANDALONE_MONTH_OR_ORDINAL_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = halfRe.exec(text)) !== null) {
-    const insideAtom = atoms.some((a) => m!.index >= a.start && m!.index < a.end);
+  while ((m = STANDALONE_MONTH_OR_ORDINAL_RE.exec(text)) !== null) {
+    const matchEnd = m.index + m[0].length;
+    const insideAtom = atoms.some((a) => m!.index >= a.start && matchEnd <= a.end);
     if (!insideAtom) {
-      return true;
-    }
-  }
-
-  // Standalone "tuần này"/"tuần sau"/"tuần tới" or "tháng này"/"tháng sau"/"tháng tới" not attached to a weekday.
-  STANDALONE_WEEK_OR_MONTH_RE.lastIndex = 0;
-  while ((m = STANDALONE_WEEK_OR_MONTH_RE.exec(text)) !== null) {
-    const insideAtom = atoms.some((a) => m!.index >= a.start && m!.index < a.end);
-    if (!insideAtom) {
-      // Allow "tháng này" only if it looks like nothing? Actually standalone "tuần sau"/"tháng sau" is ambiguous.
       return true;
     }
   }
@@ -458,7 +815,7 @@ const LEADING_REASON_FILLER_RE =
 const TRAILING_REASON_PARTICLE_RE =
   /(?:[\s,:;\-–—→.!?]*(?<![\p{L}\p{N}_])(?:(?:(?:có|co)\s+)?(?:được|duoc|đc|dc)\s+(?:không|khong|ko)(?:\s+(?:nhé|nhe|nha|ạ))?|(?:không|khong)\s+ạ|nhé|nhe|nha|ạ)(?![\p{L}\p{N}_])[\s,:;\-–—→.!?]*|[\s,:;\-–—→.!?]+)$/iu;
 
-function extractReason(norm: NormalizedText, removedNormSpans: Span[]): string | undefined {
+export function extractReason(norm: NormalizedText, removedNormSpans: Span[]): string | undefined {
   const origSpans = removedNormSpans
     .filter((s) => s.end > s.start)
     .map((s) => ({
@@ -529,7 +886,12 @@ export function parseMessage(text: string, today: string): ParseResult {
   }
 
   const rawAtoms = findRawDateAtoms(norm, today);
-  const attached = attachPartsAndPrefixes(norm, rawAtoms);
+  const merged = mergeWeekdayAndAbsoluteAtoms(norm, rawAtoms);
+  if (merged.error) {
+    return { ok: false, reason: merged.error };
+  }
+
+  const attached = attachPartsAndPrefixes(norm, merged.atoms);
   if (attached.error) {
     return { ok: false, reason: attached.error };
   }
@@ -540,8 +902,11 @@ export function parseMessage(text: string, today: string): ParseResult {
     return { ok: false, reason: "ambiguous" };
   }
 
+  const halfDaySpans = findHalfDaySpans(norm);
+  const hasHalfDay = halfDaySpans.length > 0;
+
   if (atoms.length === 0) {
-    return { ok: false, reason: "no_date" };
+    return { ok: false, reason: hasHalfDay ? "ambiguous" : "no_date" };
   }
 
   let startDate: string;
@@ -556,10 +921,27 @@ export function parseMessage(text: string, today: string): ParseResult {
     if (atom.precededByTu) {
       return { ok: false, reason: "ambiguous" };
     }
+    let part = atom.part;
+    if (hasHalfDay) {
+      const halfResolved = resolveSingleDateHalfDay(
+        norm,
+        typeScan.type,
+        atom.date,
+        atom.hasExplicitPart,
+        atom.part,
+        [{ start: atom.start, end: atom.end }],
+        halfDaySpans,
+      );
+      if (!halfResolved.ok) {
+        return halfResolved;
+      }
+      part = halfResolved.part;
+      removedSpans.push(...halfResolved.extraRemovedSpans);
+    }
     startDate = atom.date;
     endDate = atom.date;
-    rawStartPart = atom.part;
-    rawEndPart = atom.part;
+    rawStartPart = part;
+    rawEndPart = part;
     removedSpans.push({ start: atom.start, end: atom.end });
   } else if (atoms.length === 2) {
     const first = atoms[0];
@@ -567,6 +949,19 @@ export function parseMessage(text: string, today: string): ParseResult {
     const gap = norm.normalized.slice(first.end, second.start);
 
     if (RANGE_CONNECTOR_RE.test(gap)) {
+      if (hasHalfDay) {
+        const unattached = halfDaySpans.some(
+          (s) => (s.start < first.start || s.end > first.end) && (s.start < second.start || s.end > second.end),
+        );
+        if (
+          unattached ||
+          (first.hasHalfDayWord && !first.hasExplicitPart) ||
+          (second.hasHalfDayWord && !second.hasExplicitPart)
+        ) {
+          return { ok: false, reason: "ambiguous" };
+        }
+      }
+
       let firstDate = first.date;
       let secondDate = second.date;
 
@@ -601,10 +996,30 @@ export function parseMessage(text: string, today: string): ParseResult {
       /^[\s,()]*$/.test(gap)
     ) {
       // Same date written twice (e.g. "thứ 5 (3/12)")
+      let part = first.part;
+      if (hasHalfDay) {
+        const halfResolved = resolveSingleDateHalfDay(
+          norm,
+          typeScan.type,
+          first.date,
+          first.hasExplicitPart,
+          first.part,
+          [
+            { start: first.start, end: first.end },
+            { start: second.start, end: second.end },
+          ],
+          halfDaySpans,
+        );
+        if (!halfResolved.ok) {
+          return halfResolved;
+        }
+        part = halfResolved.part;
+        removedSpans.push(...halfResolved.extraRemovedSpans);
+      }
       startDate = first.date;
       endDate = first.date;
-      rawStartPart = first.part;
-      rawEndPart = first.part;
+      rawStartPart = part;
+      rawEndPart = part;
       removedSpans.push({ start: first.start, end: second.end });
     } else {
       return { ok: false, reason: "ambiguous" };

@@ -1,4 +1,6 @@
-import type { DayPart, RequestStatus, RequestType } from "../domain/types";
+import type { TimeKind } from "../domain/timeRequest";
+import type { DayPart, RequestStatus } from "../domain/types";
+import type { StoredRequestType } from "../repo/requests";
 
 export type CardActionName =
   | "submit"
@@ -119,8 +121,39 @@ export function createCard(
   };
 }
 
-export function formatTypeVi(type: RequestType): string {
-  return type === "leave" ? "Nghỉ phép năm" : "Remote";
+export function formatTypeVi(type: StoredRequestType): string {
+  switch (type) {
+    case "leave":
+      return "Nghỉ phép năm";
+    case "remote":
+      return "Remote";
+    case "late":
+      return "Đi trễ";
+    case "early":
+      return "Về sớm";
+  }
+}
+
+export function formatDateDdMm(isoDate: string): string {
+  const parts = isoDate.split("-");
+  if (parts.length !== 3) return isoDate;
+  return `${parts[2]}/${parts[1]}`;
+}
+
+export function formatDateDdMmYyyy(isoDate: string): string {
+  const parts = isoDate.split("-");
+  if (parts.length !== 3) return isoDate;
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
+export function formatTimeShort(time: string): string {
+  const match = /^0?(\d{1,2}):(\d{2})$/.exec(time.trim());
+  if (!match) return time;
+  return `${Number(match[1])}:${match[2]}`;
+}
+
+export function formatTimeMinutesVi(kind: TimeKind, minutes: number): string {
+  return kind === "late" ? `trễ ${minutes} phút` : `sớm ${minutes} phút`;
 }
 
 export function formatPartVi(part: DayPart): string {

@@ -1,3 +1,4 @@
+import type { TimeKind } from "../domain/timeRequest";
 import type { DayPart, RequestStatus, RequestType } from "../domain/types";
 import {
   batchCreate,
@@ -15,17 +16,24 @@ import {
 } from "./fields";
 
 export type RequestSource = "rule" | "ai" | "form";
+export type StoredRequestType = RequestType | TimeKind;
+
+export function isTimeRequestType(type: StoredRequestType): type is TimeKind {
+  return type === "late" || type === "early";
+}
 
 export interface LeaveRequestRecord {
   recordId: string;
   requestId: string;
   openId: string;
-  type: RequestType;
+  type: StoredRequestType;
   startDate: string;
   endDate: string;
-  startPart: DayPart;
-  endPart: DayPart;
+  startPart?: DayPart;
+  endPart?: DayPart;
   totalDays: number;
+  time?: string;
+  minutes?: number;
   reason: string;
   status: RequestStatus;
   approvalInstanceCode: string;
@@ -37,12 +45,14 @@ export interface LeaveRequestRecord {
 export interface CreateRequestInput {
   requestId: string;
   openId: string;
-  type: RequestType;
+  type: StoredRequestType;
   startDate: string;
   endDate: string;
-  startPart: DayPart;
-  endPart: DayPart;
+  startPart?: DayPart;
+  endPart?: DayPart;
   totalDays: number;
+  time?: string;
+  minutes?: number;
   reason?: string;
   status?: RequestStatus;
   approvalInstanceCode?: string;
@@ -62,13 +72,18 @@ export interface RequestsRepo {
   ): Promise<LeaveRequestRecord | null>;
 }
 
-function asRequestType(value: string | null): RequestType {
-  return value === "remote" ? "remote" : "leave";
+function asStoredRequestType(value: string | null): StoredRequestType {
+  if (value === "remote" || value === "late" || value === "early") return value;
+  return "leave";
+}
+
+function asDayPartOptional(value: string | null): DayPart | undefined {
+  if (value === "full" || value === "morning" || value === "afternoon") return value;
+  return undefined;
 }
 
 function asDayPart(value: string | null): DayPart {
-  if (value === "morning" || value === "afternoon") return value;
-  return "full";
+  return asDayPartOptional(value) ?? "full";
 }
 
 function asRequestStatus(value: string | null): RequestStatus {
@@ -83,16 +98,25 @@ function asRequestSource(value: string | null): RequestSource {
 
 function mapRequest(record: BitableRecord, timeZone: string): LeaveRequestRecord {
   const f = record.fields;
+  const type = asStoredRequestType(readText(f.type));
+  const isTime = isTimeRequestType(type);
+  const startPart = isTime ? asDayPartOptional(readText(f.start_part)) : asDayPart(readText(f.start_part));
+  const endPart = isTime ? asDayPartOptional(readText(f.end_part)) : asDayPart(readText(f.end_part));
+  const time = readText(f.time)?.trim() || undefined;
+  const minutes = readNumber(f.minutes) ?? undefined;
+
   return {
     recordId: record.record_id,
     requestId: readText(f.request_id) ?? "",
     openId: readText(f.open_id) ?? "",
-    type: asRequestType(readText(f.type)),
+    type,
     startDate: readDate(f.start_date, timeZone) ?? "",
     endDate: readDate(f.end_date, timeZone) ?? "",
-    startPart: asDayPart(readText(f.start_part)),
-    endPart: asDayPart(readText(f.end_part)),
+    ...(startPart !== undefined ? { startPart } : {}),
+    ...(endPart !== undefined ? { endPart } : {}),
     totalDays: readNumber(f.total_days) ?? 0,
+    ...(time !== undefined ? { time } : {}),
+    ...(minutes !== undefined ? { minutes } : {}),
     reason: readText(f.reason) ?? "",
     status: asRequestStatus(readText(f.status)),
     approvalInstanceCode: readText(f.approval_instance_code) ?? "",
@@ -114,6 +138,7 @@ export function createRequestsRepo(
       const createdAt = input.createdAt ?? now;
       const updatedAt = input.updatedAt ?? now;
       const status: RequestStatus = input.status ?? "pending";
+      const isTime = isTimeRequestType(input.type);
 
       const fields: Record<string, unknown> = {
         request_id: input.requestId,
@@ -121,9 +146,7 @@ export function createRequestsRepo(
         type: input.type,
         start_date: dateStrToMs(input.startDate, timeZone),
         end_date: dateStrToMs(input.endDate, timeZone),
-        start_part: input.startPart,
-        end_part: input.endPart,
-        total_days: input.totalDays,
+        total_days: isTime ? 0 : input.totalDays,
         reason: input.reason ?? "",
         status,
         approval_instance_code: input.approvalInstanceCode ?? "",
@@ -131,6 +154,14 @@ export function createRequestsRepo(
         created_at: createdAt,
         updated_at: updatedAt,
       };
+
+      if (isTime) {
+        if (input.time !== undefined) fields.time = input.time;
+        if (input.minutes !== undefined) fields.minutes = input.minutes;
+      } else {
+        fields.start_part = input.startPart ?? "full";
+        fields.end_part = input.endPart ?? "full";
+      }
 
       const created = await batchCreate(client, appToken, tableId, [{ fields }]);
       if (created.length === 0) {

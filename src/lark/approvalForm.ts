@@ -1,12 +1,29 @@
 import { parseDate, roundAmount } from "../domain/date";
+import {
+  createTimeRequestFromTime,
+  parseTimeToMinutes,
+  type TimeKind,
+  type TimeRequest,
+} from "../domain/timeRequest";
 import type { DayPart, ParsedRequest, RequestType } from "../domain/types";
 import { DEFAULT_TIMEZONE, msToDateStr } from "../repo/fields";
 
 export const WIDGET_REMOTE_DATE_INTERVAL = "widget17804706081600001";
 export const WIDGET_REMOTE_REASON = "widget17939523781130001";
 export const WIDGET_LEAVE_GROUP = "widgetLeaveGroupV2";
+export const WIDGET_LATE_TIME = "widget17954133631310001";
+export const WIDGET_LATE_REASON = "widget17954133742090001";
+export const WIDGET_EARLY_TIME = "widget17954170805770001";
+export const WIDGET_EARLY_REASON = "widget17954170899630001";
 export const ANNUAL_LEAVE_NAME = "Annual leave";
+export const HALF_DAY_LEAVE_NAME = "Office leave (Half day)";
+// Leave type ids: GET /approval/v4/approvals/:code with with_option=true and a user_id lists them.
+export const ANNUAL_LEAVE_ID = "7373553945953730592";
+export const HALF_DAY_LEAVE_ID = "7373553946037698592";
+/** Leave types that count against annual leave. */
+export const COUNTED_LEAVE_NAMES: readonly unknown[] = [ANNUAL_LEAVE_NAME, HALF_DAY_LEAVE_NAME];
 export const DEFAULT_REMOTE_REASON = "Remote";
+export const DEFAULT_LEAVE_REASON = "Nghỉ phép năm";
 
 export const VN_TIMEZONE_OFFSET = -420;
 const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
@@ -17,11 +34,6 @@ export const REMOTE_MORNING_START = { hour: 8, minute: 30 } as const;
 export const REMOTE_MORNING_END = { hour: 12, minute: 0 } as const;
 export const REMOTE_AFTERNOON_START = { hour: 13, minute: 0 } as const;
 export const REMOTE_AFTERNOON_END = { hour: 17, minute: 0 } as const;
-
-export const LEAVE_MORNING_START = { hour: 0, minute: 0 } as const;
-export const LEAVE_MORNING_END = { hour: 12, minute: 0 } as const;
-export const LEAVE_AFTERNOON_START = { hour: 12, minute: 0 } as const;
-export const LEAVE_AFTERNOON_END = { hour: 24, minute: 0 } as const;
 
 function vnDateTimeToUtcIso(dateStr: string, hour: number, minute: number): string {
   const { year, month, day } = parseDate(dateStr);
@@ -97,40 +109,34 @@ export function buildForm(req: ParsedRequest, totalDays: number): string {
     ]);
   }
 
-  // Leave (Off — widgetLeaveGroupV2)
-  let start: string;
-  let end: string;
-
-  if (req.start === req.end && req.startPart === "morning") {
-    start = vnDateTimeToUtcIso(req.start, LEAVE_MORNING_START.hour, LEAVE_MORNING_START.minute);
-    end = vnDateTimeToUtcIso(req.end, LEAVE_MORNING_END.hour, LEAVE_MORNING_END.minute);
-  } else if (req.start === req.end && req.startPart === "afternoon") {
-    start = vnDateTimeToUtcIso(req.start, LEAVE_AFTERNOON_START.hour, LEAVE_AFTERNOON_START.minute);
-    end = vnDateTimeToUtcIso(req.end, LEAVE_AFTERNOON_END.hour, LEAVE_AFTERNOON_END.minute);
-  } else {
-    start =
-      req.startPart === "afternoon"
-        ? vnDateTimeToUtcIso(req.start, LEAVE_AFTERNOON_START.hour, LEAVE_AFTERNOON_START.minute)
-        : vnDateTimeToUtcIso(req.start, 0, 0);
-    end =
-      req.endPart === "morning"
-        ? vnDateTimeToUtcIso(req.end, LEAVE_MORNING_END.hour, LEAVE_MORNING_END.minute)
-        : vnDateTimeToUtcIso(req.end, 24, 0);
-  }
+  // Leave (Off): create takes a list of child widgets; reading an instance back returns a flat object.
+  const isFullDays = req.startPart !== "afternoon" && req.endPart !== "morning";
+  const startTime = req.startPart === "afternoon" ? "12:00" : "00:00";
+  // Lark rounds to the leave type's unit, so stop a minute early to stay inside the half day or day.
+  const endTime = req.endPart === "morning" ? "11:59" : "23:59";
 
   return JSON.stringify([
     {
       id: WIDGET_LEAVE_GROUP,
       type: "leaveGroupV2",
-      value: {
-        start,
-        end,
-        interval: String(roundAmount(totalDays)),
-        unit: "DAY",
-        name: ANNUAL_LEAVE_NAME,
-        reason,
-        timezoneOffset: VN_TIMEZONE_OFFSET,
-      },
+      value: [
+        {
+          id: "widgetLeaveGroupType",
+          type: "radioV2",
+          value: isFullDays ? ANNUAL_LEAVE_ID : HALF_DAY_LEAVE_ID,
+        },
+        {
+          id: "widgetLeaveGroupStartTime",
+          type: "date",
+          value: `${req.start}T${startTime}:00+07:00`,
+        },
+        { id: "widgetLeaveGroupEndTime", type: "date", value: `${req.end}T${endTime}:00+07:00` },
+        {
+          id: "widgetLeaveGroupReason",
+          type: "textarea",
+          value: reason || DEFAULT_LEAVE_REASON,
+        },
+      ],
     },
   ]);
 }
@@ -185,7 +191,7 @@ function inferParts(
 
 /**
  * Parse an Approval instance's `form` JSON (e.g. requests created directly in Lark Approval)
- * back into a `ParsedRequest`. Returns null if unsupported or (for leave) not Annual leave.
+ * back into a `ParsedRequest`. Returns null if unsupported or (for leave) not counted as annual leave.
  */
 export function parseApprovalForm(
   type: RequestType,
@@ -250,13 +256,13 @@ export function parseApprovalForm(
     };
   }
 
-  // Leave (Off) — only record Annual leave
+  // Leave (Off) — only record types counted as annual leave
   const leaveWidget = widgets.find(
     (w) => w.type === "leaveGroupV2" || w.id === WIDGET_LEAVE_GROUP,
   );
   if (!leaveWidget || !isPlainObject(leaveWidget.value)) return null;
 
-  if (leaveWidget.value.name !== ANNUAL_LEAVE_NAME) {
+  if (!COUNTED_LEAVE_NAMES.includes(leaveWidget.value.name)) {
     return null;
   }
 
@@ -300,4 +306,89 @@ export function parseApprovalForm(
     endPart,
     ...(reason ? { reason } : {}),
   };
+}
+
+function getTimeInTimezone(ms: number, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date(ms));
+  const hourVal = parts.find((p) => p.type === "hour")?.value ?? "00";
+  const minVal = parts.find((p) => p.type === "minute")?.value ?? "00";
+  const hour = hourVal === "24" ? "00" : hourVal.padStart(2, "0");
+  return `${hour}:${minVal.padStart(2, "0")}`;
+}
+
+/**
+ * Build the Approval `form` JSON string for Late arrival ("Đi trễ") or Early departure ("Về sớm").
+ * Writes ISO UTC timestamp matching tenant's existing forms (e.g. "2026-11-26T02:45:00Z" for 09:45 VN).
+ */
+export function buildTimeForm(req: TimeRequest): string {
+  const totalMin = parseTimeToMinutes(req.time);
+  if (totalMin === null) {
+    throw new Error(`Invalid time "${req.time}", expected HH:mm`);
+  }
+  const hour = Math.floor(totalMin / 60);
+  const minute = totalMin % 60;
+  const iso = vnDateTimeToUtcIso(req.date, hour, minute);
+
+  const timeWidgetId = req.kind === "late" ? WIDGET_LATE_TIME : WIDGET_EARLY_TIME;
+  const reasonWidgetId = req.kind === "late" ? WIDGET_LATE_REASON : WIDGET_EARLY_REASON;
+  const reason = req.reason?.trim() ?? "";
+
+  return JSON.stringify([
+    {
+      id: timeWidgetId,
+      type: "date",
+      value: iso,
+    },
+    {
+      id: reasonWidgetId,
+      type: "textarea",
+      value: reason,
+    },
+  ]);
+}
+
+/**
+ * Parse a Late/Early Approval instance's `form` JSON back into a `TimeRequest`.
+ * Returns null if the form is malformed or the time is outside working hours (08:30–17:30).
+ */
+export function parseTimeApprovalForm(
+  kind: TimeKind,
+  formJson: string,
+  timeZone: string = DEFAULT_TIMEZONE,
+): TimeRequest | null {
+  let rawWidgets: unknown;
+  try {
+    rawWidgets = JSON.parse(formJson);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(rawWidgets)) return null;
+
+  const widgets = rawWidgets.filter(isPlainObject) as RawApprovalWidget[];
+  const expectedTimeId = kind === "late" ? WIDGET_LATE_TIME : WIDGET_EARLY_TIME;
+  const expectedReasonId = kind === "late" ? WIDGET_LATE_REASON : WIDGET_EARLY_REASON;
+
+  const dateWidget =
+    widgets.find((w) => w.id === expectedTimeId) ?? widgets.find((w) => w.type === "date");
+  if (!dateWidget || typeof dateWidget.value !== "string") return null;
+
+  const ms = Date.parse(dateWidget.value);
+  if (!Number.isFinite(ms)) return null;
+
+  const date = msToDateStr(ms, timeZone);
+  const time = getTimeInTimezone(ms, timeZone);
+
+  const reasonWidget =
+    widgets.find((w) => w.id === expectedReasonId) ?? widgets.find((w) => w.type === "textarea");
+  const reason =
+    typeof reasonWidget?.value === "string" && reasonWidget.value.trim()
+      ? reasonWidget.value.trim()
+      : undefined;
+
+  return createTimeRequestFromTime(kind, date, time, reason);
 }
